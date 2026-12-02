@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { fileMeta } from '@/lib/client/files';
 import { useWakeLock } from '@/lib/client/useWakeLock';
 import type { FileMeta } from '@/lib/types';
-import { sendControl } from '@/lib/webrtc/dataChannel';
+import { normalizeBinaryPayload, sendControl } from '@/lib/webrtc/dataChannel';
 import { isChunkFrame } from '@/lib/webrtc/frameCodec';
 import { sendSelectedFiles } from '@/lib/webrtc/sender';
 import { TransferWorkerBridge } from '@/lib/webrtc/workerBridge';
@@ -132,7 +132,8 @@ export default function OfflineTransferFlow() {
       void handleControl(control, data, event.data);
     };
     data.onmessage = (event) => {
-      if (event.data instanceof ArrayBuffer) handleBinary(control, data, event.data);
+      if (typeof event.data === 'string') return;
+      handleBinary(control, data, event.data);
     };
   }
 
@@ -324,9 +325,11 @@ export default function OfflineTransferFlow() {
     }
   }
 
-  function handleBinary(control: RTCDataChannel, data: RTCDataChannel, chunk: ArrayBuffer) {
+  function handleBinary(control: RTCDataChannel, data: RTCDataChannel, rawPayload: unknown) {
     if (stepRef.current !== 'transferring') return;
     writeChainRef.current = writeChainRef.current.then(async () => {
+      const chunk = await normalizeBinaryPayload(rawPayload);
+      if (!chunk) return;
       const active = activeFileRef.current;
       if (!active || stepRef.current !== 'transferring') return;
       let rawChunk = chunk;

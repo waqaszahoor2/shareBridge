@@ -24,10 +24,10 @@ export default function CreateTransferButton({
     >
       {loading ? (
         <>
-          <span className="spinner" aria-hidden="true" /> Generating Code...
+          <span className="spinner" aria-hidden="true" /> Creating Code...
         </>
       ) : (
-        <span>Generate Transfer Code ({fileCount})</span>
+        <span>Create Transfer Code ({fileCount})</span>
       )}
     </button>
   );

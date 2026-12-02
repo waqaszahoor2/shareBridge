@@ -14,7 +14,12 @@ import {
   startSessionStatusPolling,
   startSignalSubscription
 } from '@/lib/client/signaling';
-import { ACK_STEP } from '@/lib/webrtc/chunkTransfer';
+import {
+  ACK_STEP,
+  computeAdaptiveNetworkProfile,
+  readBrowserNetworkHint,
+  updateEmaSpeed
+} from '@/lib/webrtc/chunkTransfer';
 import { isChunkFrame } from '@/lib/webrtc/frameCodec';
 import { TransferWorkerBridge } from '@/lib/webrtc/workerBridge';
 import {
@@ -31,8 +36,8 @@ import {
   prefetchIceServers
 } from '@/lib/webrtc/peerConnection';
 import { sha256Hex } from '@/lib/crypto/sessionCrypto';
-import { sendControl } from '@/lib/webrtc/dataChannel';
-import { triggerFileDownload, validateIncomingManifest } from '@/lib/webrtc/receiver';
+import { normalizeBinaryPayload, sendControl } from '@/lib/webrtc/dataChannel';
+import { assembleDownloadFromChunksOrOpfs, triggerFileDownload, validateIncomingManifest } from '@/lib/webrtc/receiver';
 import { checkBrowserCapabilities } from '@/lib/client/capability';
 import { clearSessionSnapshot, readSessionSnapshot, writeSessionSnapshot } from '@/lib/client/sessionStorage';
 import { recordTransferHistory } from '@/lib/client/history';
@@ -57,7 +62,7 @@ import {
   type LocalDeviceIdentity,
   type PairedDevice
 } from '@/lib/crypto/devicePairing';
-import type { FileMeta, IceRouteType, SignalMessage, TransferState } from '@/lib/types';
+import type { FileMeta, IceRouteType, NetworkQuality, SignalMessage, TransferState } from '@/lib/types';
 
 import ConnectionStatus from './ConnectionStatus';
 import ErrorMessage from './ErrorMessage';
@@ -67,6 +72,7 @@ import { IconArrowLeft, IconCheck, IconCopy, IconDevices, IconDownload, IconFold
 import ReceiverJoin from './ReceiverJoin';
 import ToastNotification, { ToastMessage } from './ToastNotification';
 import TransferProgress from './TransferProgress';
+import TransferStepper from './TransferStepper';
 import WorkflowSidebar from './WorkflowSidebar';
 
 type WriterLike = {
@@ -169,6 +175,8 @@ export default function ReceiveFlow() {
   const [iceRoute, setIceRoute] = useState<IceRouteType>('unknown');
   const [rttMs, setRttMs] = useState<number | undefined>(undefined);
   const [activeStreams, setActiveStreams] = useState(1);
+  const [networkQuality, setNetworkQuality] = useState<NetworkQuality>('medium');
+  const [chunkSizeBytes, setChunkSizeBytes] = useState(64 * 1024);
   const [pairedInvites, setPairedInvites] = useState<IncomingPairInvite[]>([]);
   const [remotePeerDevice, setRemotePeerDevice] = useState<PairedDevice | null>(null);
   const [pairSaved, setPairSaved] = useState(false);
@@ -203,6 +211,12 @@ export default function ReceiveFlow() {
   const statsIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const rtcInitiatedRef = useRef(false);
   const resumeOffsetsRef = useRef<Record<string, number>>({});
+  const ackStepRef = useRef(ACK_STEP);
+  const emaSpeedRef = useRef(0);
+  const lastSpeedSampleAtRef = useRef(0);
+  const lastSpeedSampleBytesRef = useRef(0);
+  const lastStatsBytesRef = useRef(0);
+  const lastStatsAtRef = useRef(0);
 
   const totalBytes = useMemo(() => incoming.reduce((sum, file) => sum + file.size, 0), [incoming]);
   const totalProgress = totalBytes ? Math.min(100, (totalReceived / totalBytes) * 100) : 0;
@@ -496,7 +510,7 @@ export default function ReceiveFlow() {
       parallelPcsRef.current[idx] = { pc: pPc, channel: pChan, pendingIce: [] };
 
       pChan.onmessage = (event) => {
-        if (event.data instanceof ArrayBuffer && controlChannelRef.current) {
+        if (controlChannelRef.current) {
           enqueueBinary(controlChannelRef.current, pChan, event.data);
         }
       };
@@ -632,18 +646,64 @@ export default function ReceiveFlow() {
               if (pcRef.current === pc) setPeerStatus('Peer connected — receiving transfer stream');
             });
 
+          lastStatsAtRef.current = performance.now();
+          lastStatsBytesRef.current = 0;
+
           statsIntervalRef.current = setInterval(() => {
-            if (!pcRef.current) return;
-            void pcRef.current.getStats().then((stats) => {
+            const currentPc = pcRef.current;
+            if (!currentPc) return;
+            void currentPc.getStats().then((stats) => {
+              const now = performance.now();
+              let measuredRtt: number | undefined;
+              let availableIncomingBitrate: number | undefined;
+              let bytesReceived = 0;
+
               for (const report of stats.values()) {
-                const pair = report as RTCIceCandidatePairStats & { selected?: boolean };
-                if (report.type === 'candidate-pair' && (pair.selected || pair.nominated) && typeof pair.currentRoundTripTime === 'number') {
-                  setRttMs(pair.currentRoundTripTime * 1000);
-                  break;
+                if (report.type === 'candidate-pair') {
+                  const pair = report as RTCIceCandidatePairStats & { selected?: boolean; availableIncomingBitrate?: number };
+                  if (pair.selected || pair.nominated) {
+                    if (typeof pair.currentRoundTripTime === 'number') {
+                      measuredRtt = pair.currentRoundTripTime * 1000;
+                    }
+                    if (typeof pair.availableIncomingBitrate === 'number') {
+                      availableIncomingBitrate = pair.availableIncomingBitrate;
+                    }
+                    if (typeof pair.bytesReceived === 'number') {
+                      bytesReceived = pair.bytesReceived;
+                    }
+                  }
                 }
               }
+
+              const elapsedStatsMs = Math.max(now - lastStatsAtRef.current, 1);
+              const wireThroughput =
+                bytesReceived > lastStatsBytesRef.current && lastStatsBytesRef.current > 0
+                  ? ((bytesReceived - lastStatsBytesRef.current) / elapsedStatsMs) * 1000
+                  : undefined;
+              lastStatsBytesRef.current = bytesReceived;
+              lastStatsAtRef.current = now;
+
+              const throughputEstimate =
+                emaSpeedRef.current > 0
+                  ? emaSpeedRef.current
+                  : wireThroughput ?? (availableIncomingBitrate ? availableIncomingBitrate / 8 : undefined);
+
+              const hint = readBrowserNetworkHint();
+              const profile = computeAdaptiveNetworkProfile({
+                maxMessageSize: currentPc.sctp?.maxMessageSize,
+                rttMs: measuredRtt ?? hint.rttMs,
+                throughputBytesPerSec: throughputEstimate,
+                downlinkMbps: hint.downlinkMbps,
+                effectiveType: hint.effectiveType,
+                saveData: hint.saveData
+              });
+
+              ackStepRef.current = profile.ackStep;
+              setRttMs(measuredRtt);
+              setNetworkQuality(profile.quality);
+              setChunkSizeBytes(profile.chunkSize);
             }).catch(() => undefined);
-          }, 2_000);
+          }, 1_000);
         }
         if (pc.connectionState === 'disconnected') {
           setPeerStatus('Reconnecting peer network...');
@@ -740,6 +800,15 @@ export default function ReceiveFlow() {
       receiverIdRef.current = session.receiverId || '';
       resumeTokenRef.current = session.resumeToken || session.token || '';
 
+      if (Array.isArray(session.files) && session.files.length > 0) {
+        try {
+          const previewFiles = validateIncomingManifest(session.files);
+          incomingRef.current = previewFiles;
+          totalBytesRef.current = previewFiles.reduce((sum, f) => sum + f.size, 0);
+          setIncoming(previewFiles);
+        } catch {}
+      }
+
       writeSessionSnapshot(
         STORAGE_KEY,
         JSON.stringify({
@@ -833,7 +902,8 @@ export default function ReceiveFlow() {
       }
     };
     dataChannel.onmessage = (event) => {
-      if (event.data instanceof ArrayBuffer) enqueueBinary(controlChannel, dataChannel, event.data);
+      if (typeof event.data === 'string') return;
+      enqueueBinary(controlChannel, dataChannel, event.data);
     };
   }
 
@@ -958,6 +1028,10 @@ export default function ReceiveFlow() {
         resumeOffsetsRef.current = resumeOffsets;
         startedAtRef.current = performance.now();
         lastUiRef.current = performance.now();
+        emaSpeedRef.current = 0;
+        lastSpeedSampleAtRef.current = performance.now();
+        lastSpeedSampleBytesRef.current = alreadyReceivedTotal;
+        ackStepRef.current = ACK_STEP;
         totalReceivedRef.current = alreadyReceivedTotal;
         setTotalReceived(alreadyReceivedTotal);
 
@@ -1075,21 +1149,25 @@ export default function ReceiveFlow() {
     }
 
     if (supportsOriginPrivateFileSystem()) {
-      const storage = navigator.storage as StorageManager & {
-        getDirectory: () => Promise<DirectoryHandleLike>;
-      };
-      const root = await storage.getDirectory();
-      const checkpoint = resumeExisting ? await getTransferCheckpoint(meta.name, meta.size) : null;
-      const temporaryName = checkpoint?.opfsTempName || `peerbridge-${crypto.randomUUID()}`;
-      const handle = await root.getFileHandle(temporaryName, { create: true });
-      return {
-        writer: await handle.createWritable({ keepExistingData: Boolean(checkpoint) }),
-        getFile: () => handle.getFile(),
-        saveDirectly: false,
-        opfsTempName: temporaryName,
-        existingBytes: checkpoint?.flushedByteOffset ?? 0,
-        cleanup: () => root.removeEntry?.(temporaryName) ?? Promise.resolve()
-      };
+      try {
+        const storage = navigator.storage as StorageManager & {
+          getDirectory: () => Promise<DirectoryHandleLike>;
+        };
+        const root = await storage.getDirectory();
+        const checkpoint = resumeExisting ? await getTransferCheckpoint(meta.name, meta.size) : null;
+        const temporaryName = checkpoint?.opfsTempName || `peerbridge-${crypto.randomUUID()}`;
+        const handle = await root.getFileHandle(temporaryName, { create: true });
+        return {
+          writer: await handle.createWritable({ keepExistingData: Boolean(checkpoint) }),
+          getFile: () => handle.getFile(),
+          saveDirectly: false,
+          opfsTempName: temporaryName,
+          existingBytes: checkpoint?.flushedByteOffset ?? 0,
+          cleanup: () => root.removeEntry?.(temporaryName) ?? Promise.resolve()
+        };
+      } catch (err) {
+        console.warn('[Storage] OPFS writable unavailable, falling back to Blob assembly:', err);
+      }
     }
 
     if (meta.size > MAX_IN_MEMORY_FILE_SIZE) {
@@ -1110,9 +1188,13 @@ export default function ReceiveFlow() {
 
     const storage = await context.storagePromise;
     if (storage) await storage.writer.close();
-    const blob = storage
-      ? await storage.getFile()
-      : new Blob(context.chunks, { type: context.meta.type });
+    const assembled = await assembleDownloadFromChunksOrOpfs({
+      name: context.meta.name,
+      type: context.meta.type,
+      chunks: context.chunks,
+      opfsGetFile: storage ? () => storage.getFile() : undefined
+    });
+    const blob = assembled.blob;
 
     if (context.receivedDecompressedBytes !== context.expectedFinalSize || blob.size !== context.expectedFinalSize) {
       throw new Error(
@@ -1166,10 +1248,12 @@ export default function ReceiveFlow() {
     }
   }
 
-  function enqueueBinary(controlChannel: RTCDataChannel, dataChannel: RTCDataChannel, buffer: ArrayBuffer) {
+  function enqueueBinary(controlChannel: RTCDataChannel, dataChannel: RTCDataChannel, rawPayload: unknown) {
     if (stateRef.current !== 'transferring') return;
 
     writeChainRef.current = writeChainRef.current.then(async () => {
+      const buffer = await normalizeBinaryPayload(rawPayload);
+      if (!buffer) return;
       let fileIndex = 0;
       let rawOffset: number | undefined;
       let rawBuffer = buffer;
@@ -1225,7 +1309,7 @@ export default function ReceiveFlow() {
       }
 
       if (context.received >= context.nextAck || context.received === context.meta.size) {
-        context.nextAck = context.received + ACK_STEP;
+        context.nextAck = context.received + ackStepRef.current;
         if (!sendControl(controlChannel, { kind: 'chunk-ack', fileId: context.meta.id, receivedBytes: context.received })) {
           throw new Error('The connection closed before received data could be acknowledged.');
         }
@@ -1235,8 +1319,16 @@ export default function ReceiveFlow() {
 
       const now = performance.now();
       if (now - lastUiRef.current > 100 || totalReceivedRef.current === totalBytesRef.current) {
+        const sampleElapsedMs = now - lastSpeedSampleAtRef.current;
+        const sampleDelta = Math.max(0, totalReceivedRef.current - lastSpeedSampleBytesRef.current);
+        if (sampleElapsedMs >= 150) {
+          emaSpeedRef.current = updateEmaSpeed(emaSpeedRef.current, sampleDelta, sampleElapsedMs);
+          lastSpeedSampleAtRef.current = now;
+          lastSpeedSampleBytesRef.current = totalReceivedRef.current;
+        }
         const elapsedSeconds = Math.max((now - startedAtRef.current) / 1000, 0.001);
-        const currentSpeed = totalReceivedRef.current / elapsedSeconds;
+        const fallbackSpeed = totalReceivedRef.current / elapsedSeconds;
+        const currentSpeed = emaSpeedRef.current > 0 ? emaSpeedRef.current : fallbackSpeed;
         const remainingBytes = Math.max(0, totalBytesRef.current - totalReceivedRef.current);
         setTotalReceived(totalReceivedRef.current);
         setSpeed(currentSpeed);
@@ -1322,6 +1414,16 @@ export default function ReceiveFlow() {
 
         <ConnectionStatus state={state} peerStatus={peerStatus} />
 
+        <TransferStepper
+          direction="receiving"
+          state={state}
+          iceRoute={iceRoute}
+          speed={speed}
+          currentBytes={totalReceived}
+          totalBytes={totalBytes}
+          eta={eta}
+        />
+
         {error && (
           <ErrorMessage
             title="Connection Alert"
@@ -1379,10 +1481,21 @@ export default function ReceiveFlow() {
             <div className="spinner" aria-hidden="true" />
             <h3>{peerStatus}</h3>
             <p className="mono">Session {code}</p>
-            {incoming.length > 0 && <FileMetadata files={incoming} totalBytes={totalBytes} />}
+            {incoming.length > 0 && (
+              <div className="incomingPreviewCard">
+                <FileMetadata files={incoming} totalBytes={totalBytes} />
+                <FilePreview files={incoming} readOnly />
+              </div>
+            )}
             <div className="actionRow" style={{ justifyContent: 'center' }}>
+              {supportsDirectory && (
+                <button type="button" className="button buttonSecondary buttonSmall" onClick={() => void pickCustomDirectory()}>
+                  <IconFolder />
+                  <span>Accept &amp; Choose Save Folder</span>
+                </button>
+              )}
               <button type="button" className="button buttonGhost" onClick={cancelTransfer}>
-                Cancel
+                Decline
               </button>
             </div>
           </div>
@@ -1401,6 +1514,8 @@ export default function ReceiveFlow() {
               iceRoute={iceRoute}
               rttMs={rttMs}
               activeStreams={activeStreams}
+              networkQuality={networkQuality}
+              chunkSizeBytes={chunkSizeBytes}
             />
             <FileMetadata files={incoming} totalBytes={totalBytes} />
             <div className="actionRow">
@@ -1416,8 +1531,12 @@ export default function ReceiveFlow() {
             <div className="successIcon" aria-hidden="true">
               <IconCheck width={28} height={28} />
             </div>
-            <h3>Files Received &amp; Verified</h3>
-            <p>All chunks passed SHA-256 integrity checks and AES-256-GCM decryption.</p>
+            <h3>Saved to Device</h3>
+            <p>Saved to your Downloads folder · SHA-256 &amp; AES-256-GCM verified.</p>
+            <div className="checksumBadgeRow">
+              <span className="typeChip mono">SHA-256 Verified</span>
+              <span className="typeChip mono">AES-256-GCM</span>
+            </div>
 
             {remotePeerDevice && !pairSaved && (
               <div className="pairPromptRow">
@@ -1470,11 +1589,11 @@ export default function ReceiveFlow() {
                       <span>{file.name}</span>
                       <button
                         type="button"
-                        className="button buttonGhost buttonSmall"
+                        className="button buttonSecondary buttonSmall"
                         onClick={() => triggerFileDownload(file.blob, file.name)}
                       >
                         <IconDownload />
-                        <span>Download</span>
+                        <span>Save File Again</span>
                       </button>
                     </div>
                   ))}

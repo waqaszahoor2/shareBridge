@@ -1,7 +1,7 @@
 'use client';
 
 import { formatBytes, formatSpeed, formatTime } from '@/lib/client/files';
-import type { IceRouteType } from '@/lib/types';
+import type { IceRouteType, NetworkQuality } from '@/lib/types';
 import ConnectionPathBadge from './ConnectionPathBadge';
 
 interface TransferProgressProps {
@@ -15,6 +15,8 @@ interface TransferProgressProps {
   iceRoute?: IceRouteType;
   rttMs?: number;
   activeStreams?: number;
+  networkQuality?: NetworkQuality;
+  chunkSizeBytes?: number;
 }
 
 export default function TransferProgress({
@@ -27,7 +29,9 @@ export default function TransferProgress({
   direction,
   iceRoute = 'unknown',
   rttMs,
-  activeStreams = 1
+  activeStreams = 1,
+  networkQuality,
+  chunkSizeBytes
 }: TransferProgressProps) {
   const percent = Math.min(100, Math.max(0, progressPercentage));
 
@@ -60,6 +64,8 @@ export default function TransferProgress({
         etaSeconds={eta}
         rttMs={rttMs}
         activeStreams={activeStreams}
+        networkQuality={networkQuality}
+        chunkSizeBytes={chunkSizeBytes}
       />
 
       <div className="progressStatsGrid">

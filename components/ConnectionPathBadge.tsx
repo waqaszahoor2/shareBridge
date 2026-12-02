@@ -1,7 +1,7 @@
 'use client';
 
 import { formatSpeed, formatTime } from '@/lib/client/files';
-import type { IceRouteType } from '@/lib/types';
+import type { IceRouteType, NetworkQuality } from '@/lib/types';
 
 interface ConnectionPathBadgeProps {
   route: IceRouteType;
@@ -9,6 +9,8 @@ interface ConnectionPathBadgeProps {
   etaSeconds?: number;
   rttMs?: number;
   activeStreams?: number;
+  networkQuality?: NetworkQuality;
+  chunkSizeBytes?: number;
   encrypted?: boolean;
 }
 
@@ -19,12 +21,20 @@ const ROUTE_LABELS: Record<IceRouteType, { text: string; tone: string }> = {
   unknown: { text: 'Negotiating Path', tone: 'badgePending' }
 };
 
+const QUALITY_LABELS: Record<NetworkQuality, string> = {
+  high: 'High Speed',
+  medium: 'Standard Link',
+  low: 'Low Bandwidth'
+};
+
 export default function ConnectionPathBadge({
   route,
   speedBytesPerSec = 0,
   etaSeconds = 0,
   rttMs,
   activeStreams = 1,
+  networkQuality,
+  chunkSizeBytes,
   encrypted = true
 }: ConnectionPathBadgeProps) {
   const info = ROUTE_LABELS[route] || ROUTE_LABELS.unknown;
@@ -38,6 +48,13 @@ export default function ConnectionPathBadge({
 
       {encrypted && (
         <span className="pathMetaChip mono">AES-256-GCM</span>
+      )}
+
+      {networkQuality && (
+        <span className="pathMetaChip mono">
+          {QUALITY_LABELS[networkQuality]}
+          {chunkSizeBytes ? ` · ${Math.round(chunkSizeBytes / 1024)} KB` : ''}
+        </span>
       )}
 
       {activeStreams > 1 && (

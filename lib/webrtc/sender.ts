@@ -1,15 +1,15 @@
 'use client';
 
 import type { MutableRefObject } from 'react';
-import type { FileMeta, IceRouteType } from '@/lib/types';
+import type { FileMeta, IceRouteType, NetworkQuality } from '@/lib/types';
 import { sendControl, waitForBuffer } from './dataChannel';
 import {
-  BUFFER_HIGH_WATER_MARK,
-  BUFFER_LOW_THRESHOLD,
-  calculateAdaptiveChunkSize,
+  computeAdaptiveNetworkProfile,
   computeContiguousByteRanges,
   isCompressibleFile,
   MULTI_PC_THRESHOLD_BYTES,
+  readBrowserNetworkHint,
+  updateEmaSpeed,
   waitForFileSaved
 } from './chunkTransfer';
 import { sha256Hex } from '@/lib/crypto/sessionCrypto';
@@ -44,7 +44,13 @@ export async function sendSelectedFiles(args: {
   resumeOffsets?: Record<string, number>;
   parallelStreams?: ParallelStreamHandle[];
   zipSourceFiles?: File[];
-  onStatsUpdate?: (stats: { route: IceRouteType; rttMs?: number; chunkSize: number; activeStreams: number }) => void;
+  onStatsUpdate?: (stats: {
+    route: IceRouteType;
+    rttMs?: number;
+    chunkSize: number;
+    activeStreams: number;
+    networkQuality: NetworkQuality;
+  }) => void;
 }) {
   const {
     files,
@@ -71,38 +77,98 @@ export async function sendSelectedFiles(args: {
   const started = performance.now();
   let totalSent = files.reduce((sum, item) => sum + Math.min(item.file.size, resumeOffsets?.[item.meta.id] ?? 0), 0);
   let lastUi = 0;
+  let emaSpeed = 0;
+  let lastSpeedAt = started;
+  let lastSpeedBytes = totalSent;
 
   const maxMessage = pc.sctp?.maxMessageSize || 262_144;
-  let chunkSize = calculateAdaptiveChunkSize(maxMessage);
+  let profile = computeAdaptiveNetworkProfile({
+    maxMessageSize: maxMessage,
+    ...readBrowserNetworkHint()
+  });
+  let chunkSize = profile.chunkSize;
+  let highWaterMark = profile.highWaterMark;
+  let lowThreshold = profile.lowThreshold;
   let activeStreams = 1;
+  let prevStatsBytes = 0;
+  let prevStatsAt = performance.now();
 
   const pollStats = async () => {
     try {
       const [stats, route] = await Promise.all([pc.getStats(), getIceRoute(pc)]);
+      const now = performance.now();
       let rttMs: number | undefined;
+      let availableOutgoingBitrate: number | undefined;
+      let statsBytesSent = 0;
+      let packetLossRate: number | undefined;
+
       for (const report of stats.values()) {
-        const pair = report as RTCIceCandidatePairStats & { selected?: boolean };
-        const rtt = pair.currentRoundTripTime;
-        if (report.type === 'candidate-pair' && (pair.selected || pair.nominated) && typeof rtt === 'number') {
-          rttMs = rtt * 1000;
-          chunkSize = calculateAdaptiveChunkSize(maxMessage, rttMs);
-          break;
+        if (report.type === 'candidate-pair') {
+          const pair = report as RTCIceCandidatePairStats & { selected?: boolean };
+          if (pair.selected || pair.nominated) {
+            if (typeof pair.currentRoundTripTime === 'number') {
+              rttMs = pair.currentRoundTripTime * 1000;
+            }
+            if (typeof pair.availableOutgoingBitrate === 'number') {
+              availableOutgoingBitrate = pair.availableOutgoingBitrate;
+            }
+            if (typeof pair.bytesSent === 'number') {
+              statsBytesSent = pair.bytesSent;
+            }
+          }
+        } else if (report.type === 'remote-inbound-rtp') {
+          const remote = report as { fractionLost?: number };
+          if (typeof remote.fractionLost === 'number') {
+            packetLossRate = remote.fractionLost;
+          }
         }
       }
-      onStatsUpdate?.({ route, rttMs, chunkSize, activeStreams });
+
+      const elapsedStatsMs = Math.max(now - prevStatsAt, 1);
+      const wireThroughput =
+        statsBytesSent > prevStatsBytes && prevStatsBytes > 0
+          ? ((statsBytesSent - prevStatsBytes) / elapsedStatsMs) * 1000
+          : undefined;
+      prevStatsBytes = statsBytesSent;
+      prevStatsAt = now;
+
+      const measuredThroughput = emaSpeed > 0 ? emaSpeed : wireThroughput;
+      const hint = readBrowserNetworkHint();
+      profile = computeAdaptiveNetworkProfile({
+        maxMessageSize: maxMessage,
+        rttMs: rttMs ?? hint.rttMs,
+        throughputBytesPerSec: measuredThroughput,
+        availableOutgoingBitrate,
+        packetLossRate,
+        downlinkMbps: hint.downlinkMbps,
+        effectiveType: hint.effectiveType,
+        saveData: hint.saveData
+      });
+      chunkSize = profile.chunkSize;
+      highWaterMark = profile.highWaterMark;
+      lowThreshold = profile.lowThreshold;
+
+      onStatsUpdate?.({ route, rttMs, chunkSize, activeStreams, networkQuality: profile.quality });
     } catch (error) {
-      console.warn('[WebRTC] Could not update adaptive chunk size.', error);
+      console.warn('[WebRTC] Could not update adaptive network profile.', error);
     }
   };
 
   void pollStats();
-  const rttTimer = setInterval(() => void pollStats(), 2_000);
+  const rttTimer = setInterval(() => void pollStats(), 1_000);
 
   const reportProgress = (fileId: string, fileOffset: number) => {
     const tick = performance.now();
-    if (tick - lastUi > 100 || fileOffset === totalBytes) {
-      const elapsedSeconds = Math.max((tick - started) / 1000, 0.001);
-      const currentSpeed = totalSent / elapsedSeconds;
+    if (tick - lastUi > 100 || fileOffset === totalBytes || totalSent === totalBytes) {
+      const sampleElapsedMs = tick - lastSpeedAt;
+      const sampleDelta = Math.max(0, totalSent - lastSpeedBytes);
+      if (sampleElapsedMs >= 150) {
+        emaSpeed = updateEmaSpeed(emaSpeed, sampleDelta, sampleElapsedMs);
+        lastSpeedAt = tick;
+        lastSpeedBytes = totalSent;
+      }
+      const fallbackSpeed = totalSent / Math.max((tick - started) / 1000, 0.001);
+      const currentSpeed = emaSpeed > 0 ? emaSpeed : fallbackSpeed;
       const eta = currentSpeed > 0 ? Math.max(0, (totalBytes - totalSent) / currentSpeed) : 0;
       onProgress(fileId, fileOffset, totalSent, currentSpeed, eta);
       lastUi = tick;
@@ -142,7 +208,7 @@ export async function sendSelectedFiles(args: {
           files: zipSourceFiles,
           isCancelled,
           onChunk: async (chunk) => {
-            await waitForBuffer(channel, BUFFER_HIGH_WATER_MARK, BUFFER_LOW_THRESHOLD);
+            await waitForBuffer(channel, highWaterMark, lowThreshold);
             if (channel.readyState !== 'open') {
               throw new Error('Transfer connection lost. WebRTC data channel was closed.');
             }
@@ -207,7 +273,7 @@ export async function sendSelectedFiles(args: {
 
           while (offset < range.end) {
             if (isCancelled()) throw new Error('Transfer cancelled.');
-            await waitForBuffer(streamChannel, BUFFER_HIGH_WATER_MARK, BUFFER_LOW_THRESHOLD);
+            await waitForBuffer(streamChannel, highWaterMark, lowThreshold);
 
             if (streamChannel.readyState !== 'open') {
               throw new Error('Transfer connection lost. WebRTC data channel was closed.');

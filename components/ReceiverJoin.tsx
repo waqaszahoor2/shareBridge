@@ -28,13 +28,13 @@ export default function ReceiverJoin({ onJoin, disabled = false, loading = false
 
     const rawCandidate = showAdvancedInput && joinLinkInput.trim() ? joinLinkInput.trim() : codeDigits.trim();
     if (!rawCandidate) {
-      setValidationError('Enter a 6-digit code or paste a zero-knowledge join link.');
+      setValidationError('Enter the 6-digit code or paste a receiver link.');
       return;
     }
 
     const parsed = parseJoinInput(rawCandidate);
     if (parsed.kind === 'invalid') {
-      setValidationError('Enter a valid 6-digit code (XXX-XXX) or a Share Bridge receiver link.');
+      setValidationError('Enter a valid 6-digit code or Share Bridge receiver link.');
       return;
     }
 
@@ -48,14 +48,17 @@ export default function ReceiverJoin({ onJoin, disabled = false, loading = false
   return (
     <form className="joinForm" onSubmit={handleSubmit} noValidate>
       <div className="joinHeader">
-        <h3>Join Transfer Session</h3>
-        <p className="joinSubtext">Enter the 6-digit code or paste a zero-knowledge receiver link.</p>
+        <h3>Receive Files</h3>
+        <p className="joinSubtext">Enter the 6-digit code shown on the sending device.</p>
       </div>
 
       {!showAdvancedInput ? (
         <CodeInput
           value={codeDigits}
           onChange={handleCodeChange}
+          onDeepLinkPaste={(secret) => {
+            if (!disabled && !loading) void onJoin(secret);
+          }}
           disabled={disabled || loading}
           autoFocus
           hasError={Boolean(validationError)}
@@ -89,7 +92,7 @@ export default function ReceiverJoin({ onJoin, disabled = false, loading = false
           }}
         >
           <IconQrCode />
-          <span>{showAdvancedInput ? 'Use 6-digit quick code' : 'Paste deep-link / zero-knowledge key'}</span>
+          <span>{showAdvancedInput ? 'Use 6-digit code' : 'Paste receiver link'}</span>
         </button>
       </div>
 
@@ -110,7 +113,7 @@ export default function ReceiverJoin({ onJoin, disabled = false, loading = false
             <span className="spinner" aria-hidden="true" /> Connecting to Sender...
           </>
         ) : (
-          'Join Transfer'
+          'Connect & Receive'
         )}
       </button>
     </form>

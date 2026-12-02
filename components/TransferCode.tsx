@@ -46,7 +46,7 @@ export default function TransferCode({ code, sessionSecret, secondsLeft, onCopyS
     <div className="transferCodeBox">
       <div className="transferCodeGrid">
         <div className="transferCodeMain">
-          <span className="codeLabel">Join Code</span>
+          <span className="codeLabel">Transfer Code</span>
           <div className="codeDisplay">
             <span className="codeDigits mono">{formattedCode || code.slice(0, 8)}</span>
             <button
@@ -59,6 +59,9 @@ export default function TransferCode({ code, sessionSecret, secondsLeft, onCopyS
               <span>{copiedType === 'code' ? 'Copied' : 'Copy Code'}</span>
             </button>
           </div>
+          <p className="codeHelperText">
+            Open <span className="mono">sharebridge.my.id/receive</span> on your PC or phone and enter this code.
+          </p>
 
           <div className="deepLinkRow">
             <input
@@ -75,7 +78,7 @@ export default function TransferCode({ code, sessionSecret, secondsLeft, onCopyS
               onClick={() => copyValue(deepLink, 'link', 'Receiver deep-link copied')}
             >
               {copiedType === 'link' ? <IconCheck /> : <IconLink />}
-              <span>{copiedType === 'link' ? 'Copied Link' : 'Copy Link'}</span>
+              <span>{copiedType === 'link' ? 'Copied ✓' : 'Copy Link'}</span>
             </button>
           </div>
 
@@ -98,7 +101,7 @@ export default function TransferCode({ code, sessionSecret, secondsLeft, onCopyS
         {showQr && (
           <div className="transferCodeQr">
             <QrCodeCanvas value={deepLink} size={160} label="Scan to receive files" />
-            <span className="qrCaption">Scan for 1-click encrypted pairing</span>
+            <span className="qrCaption">Scan to open on another device</span>
           </div>
         )}
       </div>

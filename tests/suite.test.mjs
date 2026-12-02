@@ -881,3 +881,131 @@ test('IceCandidateQueue buffers candidates prior to setRemoteDescription and flu
   assert.equal(MULTI_PC_THRESHOLD_BYTES, 10 * 1024 * 1024);
   assert.equal(isCompressibleFile('installer.exe'), false);
 });
+
+// Test 45: Receiver Normalizes Mobile Blob + Desktop ArrayBuffer Payloads Sequentially
+test('normalizeBinaryPayload handles Blob and ArrayBuffer chunks in order without byte loss', async () => {
+  const source = (await readFile(new URL('../lib/webrtc/dataChannel.ts', import.meta.url), 'utf8'))
+    .replace("import { BUFFER_HIGH_WATER_MARK, BUFFER_LOW_THRESHOLD } from './chunkTransfer';", 'const BUFFER_HIGH_WATER_MARK = 1048576; const BUFFER_LOW_THRESHOLD = 262144;');
+  const javascript = ts.transpile(source, {
+    module: ts.ModuleKind.ES2022,
+    target: ts.ScriptTarget.ES2022
+  });
+  const { normalizeBinaryPayload } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+
+  const part1 = new Uint8Array([1, 2, 3, 4]).buffer;
+  const part2 = new Blob([new Uint8Array([5, 6, 7, 8])]);
+  const part3 = new Uint8Array([9, 10]);
+
+  const received = [];
+  let queue = Promise.resolve();
+
+  for (const frame of [part1, part2, part3]) {
+    queue = queue.then(async () => {
+      const normalized = await normalizeBinaryPayload(frame);
+      assert.ok(normalized instanceof ArrayBuffer);
+      received.push(...new Uint8Array(normalized));
+    });
+  }
+
+  await queue;
+  assert.deepEqual(received, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.equal(await normalizeBinaryPayload('control-json-string'), null);
+});
+
+// Test 46: OPFS Fallback Materializes Downloadable Blob When showSaveFilePicker Is Unavailable / Throws SecurityError
+test('assembleDownloadFromChunksOrOpfs falls back cleanly when OPFS/showSaveFilePicker throws SecurityError', async () => {
+  const source = (await readFile(new URL('../lib/webrtc/receiver.ts', import.meta.url), 'utf8'))
+    .replace(/^import type .*;\r?\n/, '')
+    .replace("import { safeFileName } from '@/lib/client/files';", 'const safeFileName = (n) => n;')
+    .replace("import { isCompressibleFile } from '@/lib/webrtc/chunkTransfer';", 'const isCompressibleFile = () => false;');
+  const javascript = ts.transpile(source, {
+    module: ts.ModuleKind.ES2022,
+    target: ts.ScriptTarget.ES2022
+  });
+  const mod = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+
+  const chunkA = new Uint8Array([65, 66, 67]).buffer;
+  const chunkB = new Uint8Array([68, 69]).buffer;
+  const result = await mod.assembleDownloadFromChunksOrOpfs({
+    name: 'mobile-photo.jpg',
+    type: 'image/jpeg',
+    chunks: [chunkA, chunkB],
+    opfsGetFile: async () => {
+      throw new DOMException('User activation expired', 'SecurityError');
+    }
+  });
+
+  assert.equal(result.mode, 'memory');
+  assert.equal(result.fileName, 'mobile-photo.jpg');
+  assert.equal(result.size, 5);
+  assert.equal(await result.blob.text(), 'ABCDE');
+});
+
+// Test 47: Adaptive Network Profile Scales Chunk Size, Buffers & ACK Window to User Internet Quality
+test('computeAdaptiveNetworkProfile scales chunks and buffer limits across fast, standard, and slow networks', async () => {
+  const { computeAdaptiveNetworkProfile } = await import('../lib/webrtc/chunkTransfer.ts');
+
+  const fiberProfile = computeAdaptiveNetworkProfile({
+    maxMessageSize: 262_144,
+    rttMs: 14,
+    throughputBytesPerSec: 12 * 1024 * 1024,
+    packetLossRate: 0
+  });
+  assert.equal(fiberProfile.quality, 'high');
+  assert.equal(fiberProfile.chunkSize, 240 * 1024);
+  assert.equal(fiberProfile.highWaterMark, 4 * 1024 * 1024);
+  assert.equal(fiberProfile.ackStep, 2 * 1024 * 1024);
+
+  const fastWifiProfile = computeAdaptiveNetworkProfile({
+    maxMessageSize: 262_144,
+    rttMs: 22,
+    throughputBytesPerSec: 5 * 1024 * 1024
+  });
+  assert.equal(fastWifiProfile.quality, 'high');
+  assert.equal(fastWifiProfile.chunkSize, 128 * 1024);
+  assert.equal(fastWifiProfile.highWaterMark, 2 * 1024 * 1024);
+
+  const standardProfile = computeAdaptiveNetworkProfile({
+    maxMessageSize: 262_144,
+    rttMs: 75,
+    throughputBytesPerSec: 1.5 * 1024 * 1024
+  });
+  assert.equal(standardProfile.quality, 'medium');
+  assert.equal(standardProfile.chunkSize, 64 * 1024);
+  assert.equal(standardProfile.highWaterMark, 1024 * 1024);
+
+  const slow3gProfile = computeAdaptiveNetworkProfile({
+    maxMessageSize: 262_144,
+    rttMs: 210,
+    throughputBytesPerSec: 200 * 1024,
+    effectiveType: '3g'
+  });
+  assert.equal(slow3gProfile.quality, 'low');
+  assert.equal(slow3gProfile.chunkSize, 16 * 1024);
+  assert.equal(slow3gProfile.highWaterMark, 256 * 1024);
+  assert.equal(slow3gProfile.ackStep, 256 * 1024);
+
+  const severe2gProfile = computeAdaptiveNetworkProfile({
+    maxMessageSize: 262_144,
+    rttMs: 420,
+    throughputBytesPerSec: 50 * 1024,
+    effectiveType: '2g'
+  });
+  assert.equal(severe2gProfile.quality, 'low');
+  assert.equal(severe2gProfile.chunkSize, 8 * 1024);
+  assert.equal(severe2gProfile.highWaterMark, 128 * 1024);
+});
+
+// Test 48: EMA Speed Estimator Reacts Promptly to Mid-Transfer Speed Changes
+test('updateEmaSpeed adapts immediately when internet throughput drops or recovers', async () => {
+  const { updateEmaSpeed } = await import('../lib/webrtc/chunkTransfer.ts');
+
+  const initial = updateEmaSpeed(0, 5 * 1024 * 1024, 1000);
+  assert.equal(initial, 5 * 1024 * 1024);
+
+  const throttled = updateEmaSpeed(initial, 200 * 1024, 1000);
+  assert.ok(throttled < initial && throttled > 200 * 1024);
+
+  const recovered = updateEmaSpeed(200 * 1024, 8 * 1024 * 1024, 1000);
+  assert.ok(recovered > 200 * 1024 && recovered < 8 * 1024 * 1024);
+});

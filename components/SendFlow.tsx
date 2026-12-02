@@ -47,7 +47,7 @@ import {
 import { clearSessionSnapshot, readSessionSnapshot, writeSessionSnapshot } from '@/lib/client/sessionStorage';
 import { recordTransferHistory } from '@/lib/client/history';
 import { useWakeLock } from '@/lib/client/useWakeLock';
-import type { FileMeta, IceRouteType, SignalMessage, TransferState } from '@/lib/types';
+import type { FileMeta, IceRouteType, NetworkQuality, SignalMessage, TransferState } from '@/lib/types';
 
 import ConnectionStatus from './ConnectionStatus';
 import CreateTransferButton from './CreateTransferButton';
@@ -60,6 +60,7 @@ import { IconArrowLeft, IconCheck, IconClose, IconDevices, IconFileText, IconFol
 import ToastNotification, { ToastMessage } from './ToastNotification';
 import TransferCode from './TransferCode';
 import TransferProgress from './TransferProgress';
+import TransferStepper from './TransferStepper';
 import WorkflowSidebar from './WorkflowSidebar';
 
 type Selected = { file: File; meta: FileMeta };
@@ -88,6 +89,8 @@ export default function SendFlow() {
   const [iceRoute, setIceRoute] = useState<IceRouteType>('unknown');
   const [rttMs, setRttMs] = useState<number | undefined>(undefined);
   const [activeStreams, setActiveStreams] = useState(1);
+  const [networkQuality, setNetworkQuality] = useState<NetworkQuality>('medium');
+  const [chunkSizeBytes, setChunkSizeBytes] = useState(64 * 1024);
   const [pairedDevices, setPairedDevices] = useState<PairedDevice[]>([]);
   const [remotePeerDevice, setRemotePeerDevice] = useState<PairedDevice | null>(null);
   const [pairSaved, setPairSaved] = useState(false);
@@ -926,10 +929,12 @@ export default function SendFlow() {
           setSpeed(currentSpeed);
           setEta(currentEta);
         },
-        onStatsUpdate: ({ route, rttMs: measuredRtt, activeStreams: streams }) => {
+        onStatsUpdate: ({ route, rttMs: measuredRtt, chunkSize: activeChunk, activeStreams: streams, networkQuality: quality }) => {
           setIceRoute(route);
           setRttMs(measuredRtt);
           setActiveStreams(streams);
+          setChunkSizeBytes(activeChunk);
+          setNetworkQuality(quality);
         }
       });
 
@@ -1022,6 +1027,16 @@ export default function SendFlow() {
         </div>
 
         <ConnectionStatus state={state} peerStatus={peerStatus} sendMode={sendMode} />
+
+        <TransferStepper
+          direction="sending"
+          state={state}
+          iceRoute={iceRoute}
+          speed={speed}
+          currentBytes={sentBytes}
+          totalBytes={totalBytes}
+          eta={eta}
+        />
 
         {error && (
           <ErrorMessage
@@ -1244,6 +1259,8 @@ export default function SendFlow() {
               iceRoute={iceRoute}
               rttMs={rttMs}
               activeStreams={activeStreams}
+              networkQuality={networkQuality}
+              chunkSizeBytes={chunkSizeBytes}
             />
             <div className="actionRow">
               <button type="button" className="button buttonGhost" onClick={() => {

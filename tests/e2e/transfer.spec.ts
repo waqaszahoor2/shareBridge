@@ -119,7 +119,7 @@ test('two isolated contexts transfer text and binary file end-to-end under CDP t
     await senderPage.locator('#sharedTextInput').fill(secretText);
     await senderPage.getByLabel('Filename for text note').fill('e2e-note.txt');
     await senderPage.getByRole('button', { name: /Add Text to Transfer/i }).click();
-    await senderPage.getByRole('button', { name: /Generate Transfer Code/i }).click();
+    await senderPage.getByRole('button', { name: /Create Transfer Code/i }).click();
 
     const deepLinkInput = senderPage.getByLabel('One-click receiver deep-link');
     await expect(deepLinkInput).toHaveValue(/\/receive\?code=/);
@@ -131,7 +131,7 @@ test('two isolated contexts transfer text and binary file end-to-end under CDP t
     await senderPage.getByRole('button', { name: /Approve & Send Files/i }).click();
 
     await expect(senderPage.getByRole('heading', { name: /Transfer Complete/i })).toBeVisible();
-    await expect(receiverPage.getByRole('heading', { name: /Files Received & Verified/i })).toBeVisible();
+    await expect(receiverPage.getByRole('heading', { name: /Saved to Device/i })).toBeVisible();
     await expect(receiverPage.locator('.receivedTextPre')).toContainText(secretText);
 
     await assertZeroCspViolations(senderPage, senderDiag);
@@ -152,7 +152,7 @@ test('two isolated contexts transfer text and binary file end-to-end under CDP t
       mimeType: 'application/octet-stream',
       buffer: payloadBytes
     });
-    await senderPage.getByRole('button', { name: /Generate Transfer Code/i }).click();
+    await senderPage.getByRole('button', { name: /Create Transfer Code/i }).click();
 
     const fileDeepLinkInput = senderPage.getByLabel('One-click receiver deep-link');
     await expect(fileDeepLinkInput).toHaveValue(/http:\/\/127\.0\.0\.1:3000\/receive\?code=/);
@@ -173,7 +173,8 @@ test('two isolated contexts transfer text and binary file end-to-end under CDP t
     expect(actualSha).toBe(expectedSha);
 
     await expect(senderPage.getByRole('heading', { name: /Transfer Complete/i })).toBeVisible();
-    await expect(receiverPage.getByRole('heading', { name: /Files Received & Verified/i })).toBeVisible();
+    await expect(receiverPage.getByRole('heading', { name: /Saved to Device/i })).toBeVisible();
+    await expect(receiverPage.getByRole('button', { name: /Save File Again/i })).toBeVisible();
 
     await assertZeroCspViolations(senderPage, senderDiag);
     await assertZeroCspViolations(receiverPage, receiverDiag);
@@ -256,7 +257,7 @@ test('OPFS byte-offset checkpoint resumes interrupted transfer from exact flushe
       mimeType: 'application/octet-stream',
       buffer: fullBuffer
     });
-    await senderPage.getByRole('button', { name: /Generate Transfer Code/i }).click();
+    await senderPage.getByRole('button', { name: /Create Transfer Code/i }).click();
 
     const resumeDeepLinkInput = senderPage.getByLabel('One-click receiver deep-link');
     await expect(resumeDeepLinkInput).toHaveValue(/http:\/\/127\.0\.0\.1:3000\/receive\?code=/);
@@ -278,7 +279,7 @@ test('OPFS byte-offset checkpoint resumes interrupted transfer from exact flushe
     expect(createHash('sha256').update(assembled).digest('hex')).toBe(expectedSha);
 
     await expect(senderPage.getByRole('heading', { name: /Transfer Complete/i })).toBeVisible();
-    await expect(receiverPage.getByRole('heading', { name: /Files Received & Verified/i })).toBeVisible();
+    await expect(receiverPage.getByRole('heading', { name: /Saved to Device/i })).toBeVisible();
 
     await assertZeroCspViolations(senderPage, senderDiag);
     await assertZeroCspViolations(receiverPage, receiverDiag);

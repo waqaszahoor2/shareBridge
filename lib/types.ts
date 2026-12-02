@@ -24,6 +24,8 @@ export type FileMeta = {
 
 export type IceRouteType = 'lan' | 'direct' | 'relay' | 'unknown';
 
+export type NetworkQuality = 'high' | 'medium' | 'low';
+
 export type TransferState =
   | 'idle'
   | 'selecting'
