@@ -1,5 +1,7 @@
 'use client';
 
+import { IconAlert, IconRefresh } from './Icons';
+
 interface ErrorMessageProps {
   title?: string;
   message: string;
@@ -19,7 +21,9 @@ export default function ErrorMessage({
 
   return (
     <div className="errorAlert" role="alert">
-      <div className="errorIcon">⚠️</div>
+      <div className="errorIcon" aria-hidden="true">
+        <IconAlert width={20} height={20} />
+      </div>
       <div className="errorContent">
         <h4 className="errorTitle">{title}</h4>
         <p className="errorMainText">{message}</p>
@@ -38,7 +42,8 @@ export default function ErrorMessage({
         <div className="errorActions">
           {onRetry && (
             <button type="button" className="button buttonSmall buttonPrimary" onClick={onRetry}>
-              🔄 Try Again
+              <IconRefresh />
+              <span>Try Again</span>
             </button>
           )}
           {onDismiss && (

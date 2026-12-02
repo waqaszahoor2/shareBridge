@@ -1,4 +1,4 @@
-import { enforceRateLimit, isSameOrigin, noStoreJson, normalizeCode } from '@/lib/server/security';
+import { enforceRateLimit, isSameOrigin, noStoreJson, normalizeSessionKey } from '@/lib/server/security';
 import { hasRedis } from '@/lib/server/store';
 import { authenticateSignal } from '@/lib/server/signalAuth';
 import { getSignalChannel, getSignalRealtime } from '@/lib/server/signalRealtime';
@@ -38,7 +38,7 @@ export async function POST(request: Request) {
     return noStoreJson({ success: false, error: 'Invalid signal stream request.' }, { status: 400 });
   }
 
-  const code = normalizeCode(body.code);
+  const code = normalizeSessionKey(body.code);
   const role = body.role === 'sender' || body.role === 'receiver' ? body.role : null;
   const token = typeof body.token === 'string' ? body.token : '';
   if (!code || !role || !(await authenticateSignal(code, role, token))) {

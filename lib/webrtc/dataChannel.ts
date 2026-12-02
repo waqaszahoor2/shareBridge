@@ -1,5 +1,7 @@
 'use client';
 
+import { BUFFER_HIGH_WATER_MARK, BUFFER_LOW_THRESHOLD } from './chunkTransfer';
+
 export function sendControl(channel: RTCDataChannel | null | undefined, message: unknown): boolean {
   if (!channel || channel.readyState !== 'open') return false;
   try {
@@ -11,12 +13,16 @@ export function sendControl(channel: RTCDataChannel | null | undefined, message:
   }
 }
 
-export async function waitForBuffer(channel: RTCDataChannel, highWaterMark = 1024 * 1024) {
+export async function waitForBuffer(
+  channel: RTCDataChannel,
+  highWaterMark = BUFFER_HIGH_WATER_MARK,
+  lowThreshold = BUFFER_LOW_THRESHOLD
+) {
   if (!channel || channel.readyState !== 'open') {
     throw new Error('Transfer connection interrupted (data channel is closed).');
   }
+  channel.bufferedAmountLowThreshold = Math.min(lowThreshold, Math.floor(highWaterMark / 2));
   if (channel.bufferedAmount <= highWaterMark) return;
-  channel.bufferedAmountLowThreshold = Math.min(256 * 1024, Math.floor(highWaterMark / 2));
 
   await new Promise<void>((resolve, reject) => {
     const timeout = window.setTimeout(() => {

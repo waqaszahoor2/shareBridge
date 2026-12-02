@@ -1,12 +1,12 @@
 import { createCode, createSecret, enforceRateLimit, hashSecret, isSameOrigin, noStoreJson, SESSION_TTL_SECONDS } from '@/lib/server/security';
-import { hasRedis, putIfAbsent } from '@/lib/server/store';
+import { hasRedis, put, putIfAbsent } from '@/lib/server/store';
 import type { FileMeta } from '@/lib/types';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
-const MAX_FILES = 20;
+const MAX_FILES = 200;
 const MAX_SINGLE_FILE_SIZE = 50 * 1024 * 1024 * 1024; // 50GB
 const MAX_TOTAL_SIZE = 100 * 1024 * 1024 * 1024; // 100GB
 
@@ -66,6 +66,7 @@ export async function POST(request: Request) {
     }
 
     let files: FileMeta[] = [];
+    let discoveryHash = '';
     try {
       const raw = await request.text();
       if (raw.length > 100_000) {
@@ -80,7 +81,10 @@ export async function POST(request: Request) {
         );
       }
       if (raw) {
-        const parsed = JSON.parse(raw) as { files?: unknown };
+        const parsed = JSON.parse(raw) as { files?: unknown; discoveryHash?: unknown };
+        if (typeof parsed.discoveryHash === 'string' && /^[a-f0-9]{64}$/i.test(parsed.discoveryHash.trim())) {
+          discoveryHash = parsed.discoveryHash.trim().toLowerCase();
+        }
         if (!Array.isArray(parsed.files)) {
           return noStoreJson(
             {
@@ -188,7 +192,11 @@ export async function POST(request: Request) {
             name: String(f.name).trim().slice(0, 255),
             size: f.size,
             type: String(f.type || 'application/octet-stream').slice(0, 120),
-            extension: String(f.extension || '').slice(0, 12)
+            extension: String(f.extension || '').slice(0, 12),
+            ...(typeof f.relativePath === 'string' && f.relativePath.trim()
+              ? { relativePath: f.relativePath.trim().slice(0, 512) }
+              : {}),
+            ...(f.isStreamedZip === true ? { isStreamedZip: true } : {})
           });
         }
       }
@@ -233,6 +241,60 @@ export async function POST(request: Request) {
     const ownerHash = hashSecret(ownerToken);
     const now = Date.now();
     const expiresAt = new Date(now + SESSION_TTL_SECONDS * 1000).toISOString();
+
+    if (discoveryHash) {
+      let shortCode = '';
+      for (let attempt = 0; attempt < 12; attempt += 1) {
+        const candidate = createCode();
+        const reserved = await putIfAbsent(`pb:short:${candidate}`, discoveryHash, SESSION_TTL_SECONDS);
+        if (reserved) {
+          shortCode = candidate;
+          break;
+        }
+      }
+
+      const sessionData = {
+        code: shortCode || discoveryHash,
+        shortCode,
+        discoveryHash,
+        ownerHash,
+        files,
+        status: 'created',
+        createdAt: now,
+        expiresAt
+      };
+
+      const created = await putIfAbsent(`pb:session:${discoveryHash}`, JSON.stringify(sessionData), SESSION_TTL_SECONDS);
+      if (created) {
+        return noStoreJson({
+          success: true,
+          code: shortCode || discoveryHash,
+          shortCode,
+          discoveryHash,
+          sessionId: discoveryHash,
+          token: ownerToken,
+          expiresIn: SESSION_TTL_SECONDS,
+          expiresAt,
+          files
+        });
+      }
+
+      if (shortCode) {
+        // Collision on discoveryHash; refresh entry with new owner
+        await put(`pb:session:${discoveryHash}`, JSON.stringify(sessionData), SESSION_TTL_SECONDS);
+        return noStoreJson({
+          success: true,
+          code: shortCode,
+          shortCode,
+          discoveryHash,
+          sessionId: discoveryHash,
+          token: ownerToken,
+          expiresIn: SESSION_TTL_SECONDS,
+          expiresAt,
+          files
+        });
+      }
+    }
 
     for (let attempt = 0; attempt < 12; attempt += 1) {
       const code = createCode();

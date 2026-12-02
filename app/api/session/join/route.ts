@@ -1,4 +1,4 @@
-import { createSecret, enforceRateLimit, hashSecret, isSameOrigin, noStoreJson, normalizeCode, PROVISIONAL_CLAIM_TTL_SECONDS, safeSecretEquals, SESSION_TTL_SECONDS } from '@/lib/server/security';
+import { createSecret, enforceRateLimit, hashSecret, isSameOrigin, noStoreJson, normalizeSessionKey, PROVISIONAL_CLAIM_TTL_SECONDS, safeSecretEquals, SESSION_TTL_SECONDS } from '@/lib/server/security';
 import { get, hasRedis, put, putIfAbsent } from '@/lib/server/store';
 import type { FileMeta } from '@/lib/types';
 
@@ -55,7 +55,7 @@ export async function POST(request: Request) {
       );
     }
 
-    let body: { code?: unknown; receiverId?: unknown; resumeToken?: unknown; token?: unknown };
+    let body: { code?: unknown; discoveryHash?: unknown; receiverId?: unknown; resumeToken?: unknown; token?: unknown };
     try {
       const raw = await request.text();
       if (!raw) {
@@ -82,10 +82,11 @@ export async function POST(request: Request) {
       );
     }
 
+    const rawHashInput = body.discoveryHash !== undefined && body.discoveryHash !== null ? String(body.discoveryHash) : '';
     const rawInput = body.code !== undefined && body.code !== null ? String(body.code) : '';
-    const code = normalizeCode(rawInput);
+    const normalizedInput = normalizeSessionKey(rawHashInput || rawInput);
 
-    if (!rawInput.trim()) {
+    if (!rawHashInput.trim() && !rawInput.trim()) {
       return noStoreJson(
         {
           success: false,
@@ -97,16 +98,22 @@ export async function POST(request: Request) {
       );
     }
 
-    if (!code || code.length !== 6) {
+    if (!normalizedInput || (normalizedInput.length !== 6 && normalizedInput.length !== 64)) {
       return noStoreJson(
         {
           success: false,
-          error: 'Invalid format. Enter a 6-digit code. Example: 438-639',
+          error: 'Invalid format. Enter a 6-digit code or zero-knowledge join link.',
           code: 'INVALID_CODE_FORMAT',
-          reasons: ['Format must be 6 digits (XXX-XXX)']
+          reasons: ['Format must be 6 digits (XXX-XXX) or a zero-knowledge join secret']
         },
         { status: 400 }
       );
+    }
+
+    let code = normalizedInput;
+    if (normalizedInput.length === 6) {
+      const mapped = await get(`pb:short:${normalizedInput}`);
+      if (mapped) code = mapped;
     }
 
     const rawSession = await get(`pb:session:${code}`);
@@ -128,6 +135,9 @@ export async function POST(request: Request) {
     }
 
     let sessionObj: {
+      code?: string;
+      shortCode?: string;
+      discoveryHash?: string;
       files?: FileMeta[];
       createdAt?: number;
       expiresAt?: string;
@@ -236,7 +246,9 @@ export async function POST(request: Request) {
 
     return noStoreJson({
       success: true,
-      code,
+      code: sessionObj.shortCode || sessionObj.code || code,
+      shortCode: sessionObj.shortCode,
+      discoveryHash: sessionObj.discoveryHash || (code.length === 64 ? code : undefined),
       sessionId: code,
       receiverId,
       token: receiverToken,

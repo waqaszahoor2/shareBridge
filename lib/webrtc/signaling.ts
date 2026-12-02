@@ -5,6 +5,8 @@ import type { FileMeta, PeerRole, SignalMessage, SignalType } from '@/lib/types'
 export type SessionResponse = {
   success?: boolean;
   code: string;
+  shortCode?: string;
+  discoveryHash?: string;
   sessionId: string;
   receiverId?: string;
   token: string;
@@ -67,11 +69,19 @@ async function postJson<T>(url: string, body: unknown, timeoutMs = 15_000): Prom
   return data;
 }
 
-export async function createTransferSession(files: FileMeta[] = []) {
-  return postJson<SessionResponse>('/api/session/create', { files });
+export async function createTransferSession(files: FileMeta[] = [], discoveryHash?: string) {
+  return postJson<SessionResponse>('/api/session/create', {
+    files,
+    ...(discoveryHash ? { discoveryHash } : {})
+  });
 }
 
-export async function joinTransferSession(args: { code: string; receiverId?: string; resumeToken?: string }) {
+export async function joinTransferSession(args: {
+  code?: string;
+  discoveryHash?: string;
+  receiverId?: string;
+  resumeToken?: string;
+}) {
   let lastError: Error | null = null;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
@@ -86,6 +96,28 @@ export async function joinTransferSession(args: { code: string; receiverId?: str
     }
   }
   throw lastError || new Error('Transfer code not found');
+}
+
+export async function notifyPairedDevice(pairHash: string, encryptedInvite: string) {
+  return postJson<{ success: boolean }>('/api/pair', {
+    action: 'notify',
+    pairHash,
+    encryptedInvite
+  });
+}
+
+export async function pollPairedInvites(pairHashes: string[]) {
+  return postJson<{ success: boolean; invites: { pairHash: string; encryptedInvite: string }[] }>('/api/pair', {
+    action: 'poll',
+    pairHashes
+  });
+}
+
+export async function ackPairedInvite(pairHash: string) {
+  return postJson<{ success: boolean }>('/api/pair', {
+    action: 'ack',
+    pairHash
+  });
 }
 
 export async function releaseTransferSession(args: {
@@ -290,7 +322,7 @@ export function startSignalSubscription(
             if (
               typeof message.id !== 'string' ||
               typeof message.seq !== 'number' ||
-              !['offer', 'answer', 'ice'].includes(message.type)
+              !['offer', 'answer', 'ice', 'parallel-offer', 'parallel-answer', 'parallel-ice'].includes(message.type)
             ) {
               throw new Error('Realtime signal stream sent an invalid message.');
             }

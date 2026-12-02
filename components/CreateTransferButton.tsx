@@ -1,5 +1,7 @@
 'use client';
 
+import { IconArrowRight } from './Icons';
+
 interface CreateTransferButtonProps {
   onClick: () => Promise<void> | void;
   disabled?: boolean;
@@ -28,7 +30,8 @@ export default function CreateTransferButton({
         </>
       ) : (
         <>
-          <span>⚡</span> Generate Transfer Code ({fileCount})
+          <span>Generate Transfer Code ({fileCount})</span>
+          <IconArrowRight />
         </>
       )}
     </button>

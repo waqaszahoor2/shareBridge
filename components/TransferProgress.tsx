@@ -1,6 +1,8 @@
 'use client';
 
 import { formatBytes, formatSpeed, formatTime } from '@/lib/client/files';
+import type { IceRouteType } from '@/lib/types';
+import ConnectionPathBadge from './ConnectionPathBadge';
 
 interface TransferProgressProps {
   progressPercentage: number;
@@ -10,6 +12,9 @@ interface TransferProgressProps {
   eta: number;
   currentFileName?: string;
   direction: 'sending' | 'receiving';
+  iceRoute?: IceRouteType;
+  rttMs?: number;
+  activeStreams?: number;
 }
 
 export default function TransferProgress({
@@ -19,7 +24,10 @@ export default function TransferProgress({
   speed,
   eta,
   currentFileName,
-  direction
+  direction,
+  iceRoute = 'unknown',
+  rttMs,
+  activeStreams = 1
 }: TransferProgressProps) {
   const percent = Math.min(100, Math.max(0, progressPercentage));
 
@@ -32,7 +40,7 @@ export default function TransferProgress({
               ? `${direction === 'sending' ? 'Sending' : 'Receiving'}: ${currentFileName}`
               : `${direction === 'sending' ? 'Sending' : 'Receiving'} files...`}
           </strong>
-          <span>{percent.toFixed(1)}%</span>
+          <span className="mono">{percent.toFixed(1)}%</span>
         </div>
         <div
           className="progressBarContainer"
@@ -46,20 +54,28 @@ export default function TransferProgress({
         </div>
       </div>
 
+      <ConnectionPathBadge
+        route={iceRoute}
+        speedBytesPerSec={speed}
+        etaSeconds={eta}
+        rttMs={rttMs}
+        activeStreams={activeStreams}
+      />
+
       <div className="progressStatsGrid">
         <div className="statItem">
           <span className="statLabel">Transferred</span>
-          <strong className="statValue">
+          <strong className="statValue mono">
             {formatBytes(currentBytes)} / {formatBytes(totalBytes)}
           </strong>
         </div>
         <div className="statItem">
           <span className="statLabel">Speed</span>
-          <strong className="statValue">{formatSpeed(speed)}</strong>
+          <strong className="statValue mono">{formatSpeed(speed)}</strong>
         </div>
         <div className="statItem">
           <span className="statLabel">Time remaining</span>
-          <strong className="statValue">
+          <strong className="statValue mono">
             {currentBytes < totalBytes && speed <= 0 ? 'Calculating…' : formatTime(eta)}
           </strong>
         </div>

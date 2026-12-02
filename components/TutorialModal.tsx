@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import { IconArrowLeft, IconArrowRight, IconCheck, IconClose, IconFile, IconLock, IconQrCode } from './Icons';
 
 const TUTORIAL_KEY = 'peerbridge_tutorial_seen_v1';
 
@@ -107,52 +108,55 @@ export default function TutorialModal({
 
   const steps = [
     {
-      badge: 'Step 1 of 4',
-      icon: '🎯',
-      title: 'Step 1 — Choose an Action',
-      description: 'Select "Send Files & Text" or "Receive Files."'
+      badge: 'Step 01 / 04',
+      Icon: IconFile,
+      title: 'Select Files, Folders, or Text',
+      description: 'Drop files, select a folder to stream as ZIP, or paste text snippets. Everything is hashed and chunked in a background Web Worker.'
     },
     {
-      badge: 'Step 2 of 4',
-      icon: '🔢',
-      title: 'Step 2 — Generate a Code',
-      description: 'The sender selects files or enters text, then generates a temporary 6-digit code.'
+      badge: 'Step 02 / 04',
+      Icon: IconQrCode,
+      title: 'Share Zero-Knowledge Code or QR',
+      description: 'Your browser generates a 32-byte secret and sends only its SHA-256 discovery hash to signaling. Share the 6-digit code, QR code, or deep-link.'
     },
     {
-      badge: 'Step 3 of 4',
-      icon: '📲',
-      title: 'Step 3 — Connect the Receiver',
-      description: 'The receiver opens the Receive page and enters the code in XXX-XXX format.'
+      badge: 'Step 03 / 04',
+      Icon: IconLock,
+      title: 'ECDH Key Exchange & Approval',
+      description: 'Click Approve & Send once. Peers negotiate an ephemeral ECDH P-256 key and encrypt every frame with AES-256-GCM.'
     },
     {
-      badge: 'Step 4 of 4',
-      icon: '⚡',
-      title: 'Step 4 — Approve and Transfer',
-      description: 'The sender clicks "Approve & Send" once. The receiver is automatically accepted and the transfer starts. Do not show a second receiver approval button.'
+      badge: 'Step 04 / 04',
+      Icon: IconCheck,
+      title: 'Direct Parallel Streaming & Resume',
+      description: 'Large files (>20 MB) stripe across parallel WebRTC channels directly to OPFS disk offsets with automatic interruption recovery.'
     }
   ];
 
   if (!isOpen) return null;
 
   const step = steps[currentStep];
+  const StepIcon = step.Icon;
 
   return (
     <div className="modalBackdrop" role="dialog" aria-modal="true" aria-label="How to Use Share Bridge Tutorial">
       <div className="tutorialModalCard" ref={modalRef}>
         <div className="tutorialHeader">
-          <span className="tutorialStepBadge">{step.badge}</span>
+          <span className="tutorialStepBadge mono">{step.badge}</span>
           <button
             type="button"
             className="modalCloseBtn"
             onClick={handleDismiss}
             aria-label="Close tutorial"
           >
-            ✕
+            <IconClose />
           </button>
         </div>
 
         <div className="tutorialBody">
-          <div className="tutorialIconBox">{step.icon}</div>
+          <div className="tutorialIconBox" aria-hidden="true">
+            <StepIcon width={24} height={24} />
+          </div>
           <h3 className="tutorialTitle">{step.title}</h3>
           <p className="tutorialDesc">{step.description}</p>
 
@@ -185,7 +189,8 @@ export default function TutorialModal({
                 className="button buttonGhost buttonSmall"
                 onClick={() => setCurrentStep((prev) => prev - 1)}
               >
-                ← Back
+                <IconArrowLeft />
+                <span>Back</span>
               </button>
             )}
           </div>
@@ -197,15 +202,17 @@ export default function TutorialModal({
                 className="button buttonPrimary buttonSmall"
                 onClick={() => setCurrentStep((prev) => prev + 1)}
               >
-                Next Step →
+                <span>Next Step</span>
+                <IconArrowRight />
               </button>
             ) : (
               <button
                 type="button"
-                className="button buttonGlow buttonSmall"
+                className="button buttonPrimary buttonSmall"
                 onClick={handleDismiss}
               >
-                Start Sharing 🚀
+                <span>Start Sharing</span>
+                <IconArrowRight />
               </button>
             )}
           </div>

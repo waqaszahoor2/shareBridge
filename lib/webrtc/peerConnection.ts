@@ -1,5 +1,8 @@
 'use client';
 
+import { readSettings } from '@/lib/client/settings';
+import type { IceRouteType } from '@/lib/types';
+
 const DEFAULT_STUN_SERVERS: RTCIceServer = {
   urls: [
     process.env.NEXT_PUBLIC_STUN_URL || 'stun:stun.l.google.com:19302',
@@ -13,6 +16,11 @@ const DEFAULT_STUN_SERVERS: RTCIceServer = {
 const ICE_CREDENTIAL_TIMEOUT_MS = 5_000;
 const ICE_SERVER_CACHE_MS = 5 * 60_000;
 let iceServersCache: { expiresAt: number; promise: Promise<RTCIceServer[]> } | null = null;
+
+function isRelayServer(server: RTCIceServer): boolean {
+  const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
+  return urls.some((u) => /^turns?:/i.test(u));
+}
 
 export async function fetchIceServers(): Promise<RTCIceServer[]> {
   const controller = new AbortController();
@@ -87,7 +95,7 @@ export function buildIceServersSync(): RTCIceServer[] {
 
 export const buildIceServers = buildIceServersSync;
 
-export async function getIceRoute(pc: RTCPeerConnection): Promise<'lan' | 'direct' | 'relay' | 'unknown'> {
+export async function getIceRoute(pc: RTCPeerConnection): Promise<IceRouteType> {
   const stats = await pc.getStats();
 
   for (const report of stats.values()) {
@@ -107,9 +115,12 @@ export async function getIceRoute(pc: RTCPeerConnection): Promise<'lan' | 'direc
   return 'unknown';
 }
 
-export async function createPeerConnection(options: { forceTurn?: boolean } = {}) {
-  const iceServers = await getIceServers();
-  const forceTurn = options.forceTurn ?? process.env.NEXT_PUBLIC_FORCE_TURN === 'true';
+export async function createPeerConnection(options: { forceTurn?: boolean; allowRelayFallback?: boolean } = {}) {
+  const settings = readSettings();
+  const allowRelay = options.allowRelayFallback ?? settings.allowRelayFallback;
+  const allIceServers = await getIceServers();
+  const iceServers = allowRelay ? allIceServers : allIceServers.filter((s) => !isRelayServer(s));
+  const forceTurn = allowRelay && (options.forceTurn ?? process.env.NEXT_PUBLIC_FORCE_TURN === 'true');
 
   const configuration: RTCConfiguration = {
     iceServers,
@@ -125,4 +136,12 @@ export async function createPeerConnection(options: { forceTurn?: boolean } = {}
   };
 
   return pc;
+}
+
+export function isRelayDisabledErrorReasons(): string[] {
+  return [
+    'Relay fallback is disabled in Settings ("Allow Relay Fallback" is OFF)',
+    'Symmetric NAT or a strict corporate firewall may be blocking direct P2P hole-punching',
+    'Enable "Allow Relay Fallback" in Settings to route encrypted packets via TURN relay'
+  ];
 }

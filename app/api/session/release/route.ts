@@ -1,4 +1,4 @@
-import { enforceRateLimit, isSameOrigin, noStoreJson, normalizeCode, safeSecretEquals } from '@/lib/server/security';
+import { enforceRateLimit, isSameOrigin, noStoreJson, normalizeSessionKey, safeSecretEquals } from '@/lib/server/security';
 import { del, get, put } from '@/lib/server/store';
 
 export const runtime = 'nodejs';
@@ -22,7 +22,7 @@ export async function POST(request: Request) {
       return noStoreJson({ success: false, error: 'Invalid JSON' }, { status: 400 });
     }
 
-    const code = normalizeCode(body.code);
+    const code = normalizeSessionKey(body.code);
     const token = typeof body.resumeToken === 'string' ? body.resumeToken : typeof body.token === 'string' ? body.token : '';
 
     if (!code || !token) {
@@ -38,9 +38,11 @@ export async function POST(request: Request) {
       }
 
       let authorized = false;
+      let shortCode = '';
       try {
-        const session = JSON.parse(rawSession) as { ownerHash?: string };
+        const session = JSON.parse(rawSession) as { ownerHash?: string; shortCode?: string };
         authorized = Boolean(session.ownerHash && safeSecretEquals(token, session.ownerHash));
+        shortCode = session.shortCode || '';
       } catch {
         return noStoreJson({ success: false, error: 'Corrupt session data' }, { status: 500 });
       }
@@ -59,6 +61,7 @@ export async function POST(request: Request) {
       }
 
       await del(`pb:session:${code}`);
+      if (shortCode) await del(`pb:short:${shortCode}`);
       await del(`pb:receiver:${code}`);
       await del(`pb:sig:${code}:sender`);
       await del(`pb:sig:${code}:receiver`);

@@ -7,7 +7,7 @@ import { SESSION_TTL_SECONDS } from '@/lib/server/security';
 const signalSchema = z.object({
   id: z.string(),
   seq: z.number().int(),
-  type: z.enum(['offer', 'answer', 'ice']),
+  type: z.enum(['offer', 'answer', 'ice', 'parallel-offer', 'parallel-answer', 'parallel-ice']),
   payload: z.unknown(),
   sentAt: z.number().int()
 });

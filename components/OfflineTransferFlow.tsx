@@ -12,6 +12,8 @@ import { createOfflinePairingCode, decodeOfflineDescription, encodeOfflineDescri
 import CodeInput from './CodeInput';
 import FileMetadata from './FileMetadata';
 import FileUploader from './FileUploader';
+import { IconArrowLeft, IconCopy, IconDownload } from './Icons';
+import QrCodeCanvas from './QrCodeCanvas';
 import TransferProgress from './TransferProgress';
 
 type OfflineRole = 'send' | 'receive';
@@ -330,9 +332,12 @@ export default function OfflineTransferFlow() {
     <main className="shell receiveLayout">
       <div className="workflowContent">
         <div className="flowHeader">
-          <Link href="/" className="backLink">← Back</Link>
+          <Link href="/" className="backLink">
+            <IconArrowLeft />
+            <span>Back</span>
+          </Link>
           <h1>Offline Hotspot Transfer</h1>
-          <p className="subtitle">Pair over local Wi-Fi or a hotspot without internet. Exchange the 6-digit code and connection text manually.</p>
+          <p className="subtitle">Pair over local Wi-Fi or a hotspot without internet. Exchange the compressed SDP QR code or connection text.</p>
         </div>
 
         <section className="receiverStepBox">
@@ -366,13 +371,24 @@ export default function OfflineTransferFlow() {
 
           {step === 'offer' && role === 'send' && (
             <>
-              <p className="codeDigits" aria-label={`Offline pairing code ${pairingCode}`}>{pairingCode.slice(0, 3)}-{pairingCode.slice(3)}</p>
-              <p>Tell the receiver this 6-digit code, then copy and send the offer text below.</p>
-              <button type="button" className="button buttonSecondary" onClick={() => void copyConnectionText(pairingCode)}>Copy 6-digit code</button>
-              <textarea className="receivedTextArea" readOnly aria-label="Offline offer connection text" value={pairingText} rows={5} />
-              <button type="button" className="button buttonSecondary" onClick={() => void copyConnectionText(pairingText)}>Copy offer text</button>
+              <p className="codeDigits mono" aria-label={`Offline pairing code ${pairingCode}`}>{pairingCode.slice(0, 3)}-{pairingCode.slice(3)}</p>
+              <p>Tell the receiver this 6-digit code, then scan the compressed offer QR code or copy the offer text below.</p>
+              <div className="offlineQrWrap">
+                <QrCodeCanvas value={pairingText} size={220} label="Compressed offline SDP offer QR code" />
+              </div>
+              <div className="actionRow">
+                <button type="button" className="button buttonSecondary buttonSmall" onClick={() => void copyConnectionText(pairingCode)}>
+                  <IconCopy />
+                  <span>Copy 6-digit code</span>
+                </button>
+                <button type="button" className="button buttonSecondary buttonSmall" onClick={() => void copyConnectionText(pairingText)}>
+                  <IconCopy />
+                  <span>Copy offer text</span>
+                </button>
+              </div>
+              <textarea className="receivedTextArea mono" readOnly aria-label="Offline offer connection text" value={pairingText} rows={4} />
               <label className="inputGroup">Paste answer connection text
-                <textarea className="receivedTextArea" value={remoteText} onChange={(event) => setRemoteText(event.target.value)} rows={3} />
+                <textarea className="receivedTextArea mono" value={remoteText} onChange={(event) => setRemoteText(event.target.value)} rows={3} />
               </label>
               <button className="button buttonPrimary" disabled={!remoteText.trim()} onClick={() => void acceptAnswer(remoteText.trim())}>Apply answer</button>
             </>
@@ -380,10 +396,16 @@ export default function OfflineTransferFlow() {
 
           {step === 'answer' && role === 'receive' && (
             <>
-              <p className="codeDigits" aria-label={`Offline pairing code ${pairingCode}`}>{pairingCode.slice(0, 3)}-{pairingCode.slice(3)}</p>
-              <p>Send this answer text to the sender. Confirm the 6-digit code matches.</p>
-              <textarea className="receivedTextArea" readOnly aria-label="Offline answer connection text" value={pairingText} rows={5} />
-              <button type="button" className="button buttonSecondary" onClick={() => void copyConnectionText(pairingText)}>Copy answer text</button>
+              <p className="codeDigits mono" aria-label={`Offline pairing code ${pairingCode}`}>{pairingCode.slice(0, 3)}-{pairingCode.slice(3)}</p>
+              <p>Scan or send this compressed answer to the sender. Confirm the 6-digit code matches.</p>
+              <div className="offlineQrWrap">
+                <QrCodeCanvas value={pairingText} size={220} label="Compressed offline SDP answer QR code" />
+              </div>
+              <textarea className="receivedTextArea mono" readOnly aria-label="Offline answer connection text" value={pairingText} rows={4} />
+              <button type="button" className="button buttonSecondary buttonSmall" onClick={() => void copyConnectionText(pairingText)}>
+                <IconCopy />
+                <span>Copy answer text</span>
+              </button>
               <p>Once both data channels open, the sender will begin the transfer.</p>
             </>
           )}

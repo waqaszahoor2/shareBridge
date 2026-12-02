@@ -4,7 +4,7 @@ import type { FileMeta } from '@/lib/types';
 import { safeFileName } from '@/lib/client/files';
 
 export function validateIncomingManifest(files: unknown): FileMeta[] {
-  if (!Array.isArray(files) || files.length === 0 || files.length > 20) {
+  if (!Array.isArray(files) || files.length === 0 || files.length > 200) {
     throw new Error('Sender provided an invalid file list.');
   }
   return files.map((item) => {
@@ -21,7 +21,9 @@ export function validateIncomingManifest(files: unknown): FileMeta[] {
       name: value.name,
       size: value.size,
       type: typeof value.type === 'string' ? value.type.slice(0, 120) : 'application/octet-stream',
-      extension: typeof value.extension === 'string' ? value.extension.slice(0, 12) : ''
+      extension: typeof value.extension === 'string' ? value.extension.slice(0, 12) : '',
+      ...(typeof value.relativePath === 'string' ? { relativePath: value.relativePath.slice(0, 512) } : {}),
+      ...(value.isStreamedZip === true ? { isStreamedZip: true } : {})
     };
   });
 }

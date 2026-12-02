@@ -1,6 +1,6 @@
 export type PeerRole = 'sender' | 'receiver';
 
-export type SignalType = 'offer' | 'answer' | 'ice';
+export type SignalType = 'offer' | 'answer' | 'ice' | 'parallel-offer' | 'parallel-answer' | 'parallel-ice';
 
 export type SignalMessage = {
   id: string;
@@ -16,7 +16,11 @@ export type FileMeta = {
   size: number;
   type: string;
   extension: string;
+  relativePath?: string;
+  isStreamedZip?: boolean;
 };
+
+export type IceRouteType = 'lan' | 'direct' | 'relay' | 'unknown';
 
 export type TransferState =
   | 'idle'
@@ -36,15 +40,19 @@ export type TransferState =
 
 export type ControlMessage =
   | { kind: 'receiver-ready'; receiverId: string }
+  | { kind: 'ecdh-init'; publicKey: JsonWebKey; deviceId?: string; deviceName?: string; ecdsaPublicKey?: JsonWebKey; signature?: string }
+  | { kind: 'ecdh-ack'; publicKey: JsonWebKey; deviceId?: string; deviceName?: string; ecdsaPublicKey?: JsonWebKey; signature?: string }
   | { kind: 'transfer-approved'; sessionId: string; files: FileMeta[] }
   | { kind: 'manifest'; sessionId: string; files: FileMeta[] }
-  | { kind: 'manifest-ready' }
-  | { kind: 'file-start'; file: FileMeta; chunkSize: number }
+  | { kind: 'manifest-ready'; resumeOffsets?: Record<string, number> }
+  | { kind: 'resume-from'; fileId: string; byteOffset: number; command: string }
+  | { kind: 'file-start'; file: FileMeta; chunkSize: number; startOffset?: number; streamCount?: number; isStreamedZip?: boolean }
   | { kind: 'chunk-ack'; fileId: string; receivedBytes: number }
-  | { kind: 'file-end'; fileId: string }
+  | { kind: 'file-end'; fileId: string; finalBytes?: number }
   | { kind: 'file-saved'; fileId: string }
   | { kind: 'all-complete' }
+  | { kind: 'pair-request'; deviceId: string; deviceName: string; ecdhPublicKey: JsonWebKey; ecdsaPublicKey: JsonWebKey; fingerprint: string }
+  | { kind: 'pair-accepted'; deviceId: string; deviceName: string; ecdhPublicKey: JsonWebKey; ecdsaPublicKey: JsonWebKey; fingerprint: string }
   | { kind: 'cancel'; reason?: string }
   | { kind: 'decline' }
   | { kind: 'error'; message: string };
-

@@ -10,8 +10,8 @@ const nextConfig = {
     // WebRTC ICE/STUN/TURN requires broad connect-src; data channel is not HTTP so
     // it isn't controlled by CSP, but the signaling fetch calls and STUN checks are.
     const connectSrc = isDev
-      ? "connect-src 'self' ws: wss: stun: turn:"
-      : "connect-src 'self' stun: turn: https:";
+      ? "connect-src 'self' ws: wss: stun: turn: http: https:"
+      : "connect-src 'self' wss: stun: turn: https:";
     const csp = [
       "default-src 'self'",
       "base-uri 'self'",

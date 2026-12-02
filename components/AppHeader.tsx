@@ -3,8 +3,6 @@
 import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-
-import TutorialModal from '@/components/TutorialModal';
 import {
   applyThemeMode,
   readThemeMode,
@@ -12,13 +10,29 @@ import {
   THEME_CHANGE_EVENT,
   type ThemeMode
 } from '@/lib/client/theme';
+import {
+  IconArrowDown,
+  IconArrowRight,
+  IconArrowUp,
+  IconCheck,
+  IconClock,
+  IconClose,
+  IconHelp,
+  IconHome,
+  IconMonitor,
+  IconMoon,
+  IconSettings,
+  IconSun
+} from './Icons';
+import TutorialModal from '@/components/TutorialModal';
 
 export function BrandMark() {
   return (
     <span className="brandMark" aria-hidden="true">
-      <svg viewBox="0 0 32 32" role="img">
-        <path d="M8 24h16a5.5 5.5 0 0 0 .7-11 8.5 8.5 0 0 0-16.2-1.6A6.4 6.4 0 0 0 8 24Z" fill="currentColor"/>
-        <path d="M16 21v-9m-4 4 4-4 4 4" fill="none" stroke="var(--accent-fg)" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"/>
+      <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M3 12.5V5.5a1.5 1.5 0 0 1 1.5-1.5h9A1.5 1.5 0 0 1 15 5.5v7" />
+        <path d="M6.5 9.5 9 7l2.5 2.5" />
+        <path d="M9 7v7" />
       </svg>
     </span>
   );
@@ -64,8 +78,8 @@ export default function AppHeader() {
 
     const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
     const handleChange = () => {
-      const current = readThemeMode();
-      if (current === 'system') applyThemeMode('system');
+      const latest = readThemeMode();
+      if (latest === 'system') applyThemeMode('system');
     };
     const handleThemeChange = (event: Event) => {
       const mode = (event as CustomEvent<ThemeMode>).detail;
@@ -96,24 +110,21 @@ export default function AppHeader() {
     closeMenu();
   }
 
-  // Header action button logic:
-  // If on /send page -> show Receive files
-  // If on /receive page -> show Send files
-  // Default -> Send files
   const isLandingPage = pathname === '/';
   const isSendPage = pathname === '/send';
   const actionHref = isSendPage ? '/receive' : '/send';
-  const actionLabel = isSendPage ? 'Receive files ↓' : 'Send files →';
+  const actionLabel = isSendPage ? 'Receive files' : 'Send files';
 
-  const themeLabels: Record<ThemeMode, { icon: string; label: string }> = {
-    light: { icon: '☀️', label: 'Light' },
-    dark: { icon: '🌙', label: 'Dark' },
-    system: { icon: '💻', label: 'System' }
+  const themeLabels: Record<ThemeMode, { Icon: typeof IconSun; label: string }> = {
+    light: { Icon: IconSun, label: 'Light' },
+    dark: { Icon: IconMoon, label: 'Dark' },
+    system: { Icon: IconMonitor, label: 'System' }
   };
+  const ActiveThemeIcon = themeLabels[theme].Icon;
 
   return (
     <>
-      <header className={`siteHeader ${isLandingPage ? 'siteHeaderLanding' : ''}`}>
+      <header className="siteHeader">
         <div className="shell headerInner">
           <Link className="brand" href="/" aria-label="Share Bridge home" onClick={closeMenu}>
             <BrandMark />
@@ -121,19 +132,18 @@ export default function AppHeader() {
           </Link>
 
           <nav className="headerNav desktopNav" aria-label="Primary navigation">
-            <Link href="/" aria-current={isLandingPage ? 'page' : undefined}>Home</Link>
-            <a href="/#how">How it works</a>
-            <a href="/#features">Features</a>
-            <a href="/#security">Security</a>
-            <Link href="/history">History</Link>
-            <Link href="/settings">Settings</Link>
+            <Link href="/send" aria-current={pathname === '/send' ? 'page' : undefined}>Send</Link>
+            <Link href="/receive" aria-current={pathname === '/receive' ? 'page' : undefined}>Receive</Link>
+            <Link href="/offline" aria-current={pathname === '/offline' ? 'page' : undefined}>Hotspot</Link>
+            <Link href="/history" aria-current={pathname === '/history' ? 'page' : undefined}>History</Link>
+            <Link href="/settings" aria-current={pathname === '/settings' ? 'page' : undefined}>Settings</Link>
             <button type="button" className="navHelpBtn" onClick={openTutorial}>
-              ❓ How to Use
+              <IconHelp />
+              <span>How to Use</span>
             </button>
           </nav>
 
           <div className="headerActions">
-            {/* Vertical Popover Theme Switcher Dropdown */}
             <div className="themeDropdownWrapper" ref={dropdownRef}>
               <button
                 type="button"
@@ -141,53 +151,36 @@ export default function AppHeader() {
                 onClick={() => setDropdownOpen(!dropdownOpen)}
                 aria-expanded={dropdownOpen}
                 aria-label="Select theme appearance"
-                title="Select theme appearance"
               >
-                <span className="triggerIcon">{themeLabels[theme].icon}</span>
+                <ActiveThemeIcon />
                 <span className="triggerLabel">{themeLabels[theme].label}</span>
-                <span className="triggerCaret" aria-hidden="true">{dropdownOpen ? '▲' : '▼'}</span>
               </button>
 
               {dropdownOpen && (
                 <div className="themeVerticalDropdown" role="menu" aria-label="Theme options">
-                  <button
-                    type="button"
-                    className={`themeDropdownItem ${theme === 'light' ? 'itemActive' : ''}`}
-                    onClick={() => handleThemeChange('light')}
-                    role="menuitem"
-                  >
-                    <span className="itemIcon">☀️</span>
-                    <span className="itemLabel">Light</span>
-                    {theme === 'light' && <span className="itemCheck">✓</span>}
-                  </button>
-
-                  <button
-                    type="button"
-                    className={`themeDropdownItem ${theme === 'dark' ? 'itemActive' : ''}`}
-                    onClick={() => handleThemeChange('dark')}
-                    role="menuitem"
-                  >
-                    <span className="itemIcon">🌙</span>
-                    <span className="itemLabel">Dark</span>
-                    {theme === 'dark' && <span className="itemCheck">✓</span>}
-                  </button>
-
-                  <button
-                    type="button"
-                    className={`themeDropdownItem ${theme === 'system' ? 'itemActive' : ''}`}
-                    onClick={() => handleThemeChange('system')}
-                    role="menuitem"
-                  >
-                    <span className="itemIcon">💻</span>
-                    <span className="itemLabel">System (Auto)</span>
-                    {theme === 'system' && <span className="itemCheck">✓</span>}
-                  </button>
+                  {(['light', 'dark', 'system'] as ThemeMode[]).map((mode) => {
+                    const { Icon, label } = themeLabels[mode];
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        className={`themeDropdownItem ${theme === mode ? 'itemActive' : ''}`}
+                        onClick={() => handleThemeChange(mode)}
+                        role="menuitem"
+                      >
+                        <Icon />
+                        <span className="itemLabel">{label}</span>
+                        {theme === mode && <IconCheck />}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
 
-            <Link className="button buttonSmall desktopSendBtn" href={actionHref}>
-              {actionLabel}
+            <Link className="button buttonPrimary buttonSmall desktopSendBtn" href={actionHref}>
+              <span>{actionLabel}</span>
+              {isSendPage ? <IconArrowDown /> : <IconArrowRight />}
             </Link>
 
             <button
@@ -198,7 +191,7 @@ export default function AppHeader() {
               aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
               aria-expanded={mobileMenuOpen}
             >
-              {mobileMenuOpen ? '✕' : '☰'}
+              {mobileMenuOpen ? <IconClose /> : <IconSettings />}
             </button>
           </div>
         </div>
@@ -206,52 +199,39 @@ export default function AppHeader() {
         {mobileMenuOpen && (
           <div className="mobileNavDrawer" role="dialog" aria-modal="true" aria-label="Mobile Navigation Menu">
             <nav className="mobileNavList">
-              <a href="/#how" onClick={closeMenu}>How it works</a>
-              <a href="/#features" onClick={closeMenu}>Features</a>
-              <a href="/#security" onClick={closeMenu}>Security</a>
+              <Link href="/send" onClick={closeMenu}>Send files</Link>
+              <Link href="/receive" onClick={closeMenu}>Receive files</Link>
+              <Link href="/offline" onClick={closeMenu}>Offline Hotspot</Link>
               <Link href="/history" onClick={closeMenu}>Transfer history</Link>
               <Link href="/settings" onClick={closeMenu}>Settings</Link>
               <button type="button" className="mobileHelpBtn" onClick={openTutorial}>
-                ❓ How to Use Tutorial
+                <IconHelp />
+                <span>How to Use</span>
               </button>
 
               <div className="mobileThemeDropdownRow">
                 <span className="mobileThemeTitle">Theme Mode</span>
                 <div className="themeVerticalList">
-                  <button
-                    type="button"
-                    className={`themeDropdownItem ${theme === 'light' ? 'itemActive' : ''}`}
-                    onClick={() => handleThemeChange('light')}
-                  >
-                    <span className="itemIcon">☀️</span>
-                    <span className="itemLabel">Light</span>
-                    {theme === 'light' && <span className="itemCheck">✓</span>}
-                  </button>
-
-                  <button
-                    type="button"
-                    className={`themeDropdownItem ${theme === 'dark' ? 'itemActive' : ''}`}
-                    onClick={() => handleThemeChange('dark')}
-                  >
-                    <span className="itemIcon">🌙</span>
-                    <span className="itemLabel">Dark</span>
-                    {theme === 'dark' && <span className="itemCheck">✓</span>}
-                  </button>
-
-                  <button
-                    type="button"
-                    className={`themeDropdownItem ${theme === 'system' ? 'itemActive' : ''}`}
-                    onClick={() => handleThemeChange('system')}
-                  >
-                    <span className="itemIcon">💻</span>
-                    <span className="itemLabel">System (Auto)</span>
-                    {theme === 'system' && <span className="itemCheck">✓</span>}
-                  </button>
+                  {(['light', 'dark', 'system'] as ThemeMode[]).map((mode) => {
+                    const { Icon, label } = themeLabels[mode];
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        className={`themeDropdownItem ${theme === mode ? 'itemActive' : ''}`}
+                        onClick={() => handleThemeChange(mode)}
+                      >
+                        <Icon />
+                        <span className="itemLabel">{label}</span>
+                        {theme === mode && <IconCheck />}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
-              <Link className="button buttonFull" href={actionHref} onClick={closeMenu}>
-                {actionLabel}
+              <Link className="button buttonPrimary buttonFull" href={actionHref} onClick={closeMenu}>
+                <span>{actionLabel}</span>
               </Link>
             </nav>
           </div>
@@ -260,23 +240,22 @@ export default function AppHeader() {
 
       <nav className="mobileBottomNav" aria-label="Quick navigation">
         <Link className={isLandingPage ? 'bottomNavActive' : ''} href="/" aria-current={isLandingPage ? 'page' : undefined}>
-          <span aria-hidden="true">⌂</span><small>Home</small>
+          <IconHome /><small>Home</small>
         </Link>
         <Link className={isSendPage ? 'bottomNavActive' : ''} href="/send" aria-current={isSendPage ? 'page' : undefined}>
-          <span aria-hidden="true">↑</span><small>Send</small>
+          <IconArrowUp /><small>Send</small>
         </Link>
         <Link className={pathname === '/receive' ? 'bottomNavActive' : ''} href="/receive" aria-current={pathname === '/receive' ? 'page' : undefined}>
-          <span aria-hidden="true">↓</span><small>Receive</small>
+          <IconArrowDown /><small>Receive</small>
         </Link>
         <Link className={pathname === '/history' ? 'bottomNavActive' : ''} href="/history" aria-current={pathname === '/history' ? 'page' : undefined}>
-          <span aria-hidden="true">◷</span><small>History</small>
+          <IconClock /><small>History</small>
         </Link>
         <Link className={pathname === '/settings' ? 'bottomNavActive' : ''} href="/settings" aria-current={pathname === '/settings' ? 'page' : undefined}>
-          <span aria-hidden="true">⚙</span><small>Settings</small>
+          <IconSettings /><small>Settings</small>
         </Link>
       </nav>
 
-      {/* Auto First-Time Visitor & Manual Help Modal */}
       <TutorialModal
         isOpen={tutorialOpen}
         onClose={() => setTutorialOpen(false)}

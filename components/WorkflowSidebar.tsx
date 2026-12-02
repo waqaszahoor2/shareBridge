@@ -2,16 +2,18 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
+import { IconArrowDown, IconArrowUp, IconClock, IconLock, IconSettings, IconWifi } from './Icons';
 
 interface WorkflowSidebarProps {
   active: 'send' | 'receive';
 }
 
 const NAV_ITEMS = [
-  { href: '/send', label: 'Share', icon: '↑' },
-  { href: '/receive', label: 'Receive', icon: '↓' },
-  { href: '/history', label: 'History', icon: '◷' },
-  { href: '/settings', label: 'Settings', icon: '⚙' }
+  { href: '/send', label: 'Send', Icon: IconArrowUp },
+  { href: '/receive', label: 'Receive', Icon: IconArrowDown },
+  { href: '/offline', label: 'Hotspot', Icon: IconWifi },
+  { href: '/history', label: 'History', Icon: IconClock },
+  { href: '/settings', label: 'Settings', Icon: IconSettings }
 ];
 
 export default function WorkflowSidebar({ active }: WorkflowSidebarProps) {
@@ -21,24 +23,24 @@ export default function WorkflowSidebar({ active }: WorkflowSidebarProps) {
     <aside className="workflowSidebar" aria-label="Transfer navigation">
       <span className="workflowSidebarLabel">Workspace</span>
       <nav>
-        {NAV_ITEMS.map((item) => {
-          const selected = item.href === `/${active}` || pathname === item.href;
+        {NAV_ITEMS.map(({ href, label, Icon }) => {
+          const selected = href === `/${active}` || pathname === href;
           return (
             <Link
-              key={item.href}
-              href={item.href}
+              key={href}
+              href={href}
               className={`workflowNavItem ${selected ? 'workflowNavItemActive' : ''}`}
               aria-current={selected ? 'page' : undefined}
             >
-              <span aria-hidden="true">{item.icon}</span>
-              {item.label}
+              <Icon />
+              <span>{label}</span>
             </Link>
           );
         })}
       </nav>
       <div className="workflowPrivacyNote">
-        <span aria-hidden="true">🔒</span>
-        <p><strong>Private by design</strong>Files move directly between devices.</p>
+        <IconLock />
+        <p><strong>Zero-knowledge E2EE</strong>Files stream directly via WebRTC + AES-256-GCM.</p>
       </div>
     </aside>
   );

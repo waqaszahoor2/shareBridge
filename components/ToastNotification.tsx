@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect } from 'react';
+import { IconAlert, IconCheck, IconClose, IconLock } from './Icons';
 
 export type ToastMessage = {
   id: string;
@@ -25,12 +26,12 @@ export default function ToastNotification({ toast, onClose, durationMs = 3000 }:
 
   return (
     <div className={`toastContainer toast-${toast.type}`} role="status">
-      <span className="toastIcon">
-        {toast.type === 'success' ? '✓' : toast.type === 'error' ? '✕' : 'ℹ'}
+      <span className="toastIcon" aria-hidden="true">
+        {toast.type === 'success' ? <IconCheck /> : toast.type === 'error' ? <IconAlert /> : <IconLock />}
       </span>
       <span className="toastText">{toast.text}</span>
       <button type="button" className="toastClose" onClick={onClose} aria-label="Close notification">
-        ×
+        <IconClose />
       </button>
     </div>
   );

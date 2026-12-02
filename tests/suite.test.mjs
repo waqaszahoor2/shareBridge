@@ -590,3 +590,169 @@ test('same-origin protection rejects mismatched origin hosts', async () => {
   assert.match(security, /return originHost === host\.toLowerCase\(\)/);
   assert.doesNotMatch(security, /allow client same-app origins/);
 });
+
+// Test 37: Contiguous Byte-Range Striping (Production Module)
+test('computeContiguousByteRanges stripes non-overlapping contiguous ranges with resume support', async () => {
+  const { computeContiguousByteRanges } = await import('../lib/webrtc/chunkTransfer.ts');
+
+  const size = 25 * 1024 * 1024 + 7; // > 20 MB with odd remainder
+  const ranges = computeContiguousByteRanges(size, 0, 4);
+  assert.equal(ranges.length, 4);
+
+  let cursor = 0;
+  for (let i = 0; i < ranges.length; i += 1) {
+    assert.equal(ranges[i].streamId, i);
+    assert.equal(ranges[i].start, cursor);
+    assert.ok(ranges[i].end > ranges[i].start);
+    cursor = ranges[i].end;
+  }
+  assert.equal(cursor, size);
+
+  // Resume from mid-file offset
+  const resumeStart = 12 * 1024 * 1024;
+  const resumed = computeContiguousByteRanges(size, resumeStart, 3);
+  assert.equal(resumed.length, 3);
+  assert.equal(resumed[0].start, resumeStart);
+  assert.equal(resumed[resumed.length - 1].end, size);
+  for (let i = 1; i < resumed.length; i += 1) {
+    assert.equal(resumed[i].start, resumed[i - 1].end);
+  }
+});
+
+// Test 38: RTT-Adaptive Chunk Sizing (Production Module)
+test('calculateAdaptiveChunkSize adapts 16KB / 64KB / 128KB based on RTT', async () => {
+  const { calculateAdaptiveChunkSize, isCompressibleFile } = await import('../lib/webrtc/chunkTransfer.ts');
+
+  assert.equal(calculateAdaptiveChunkSize(262144, 220), 16 * 1024);
+  assert.equal(calculateAdaptiveChunkSize(262144, 80), 64 * 1024);
+  assert.equal(calculateAdaptiveChunkSize(262144, undefined), 64 * 1024);
+  assert.equal(calculateAdaptiveChunkSize(262144, 12), 128 * 1024);
+  // Respects tighter SCTP maxMessageSize headroom
+  assert.equal(calculateAdaptiveChunkSize(65536, 10), 65536 - 128);
+
+  assert.equal(isCompressibleFile('dataset.json'), true);
+  assert.equal(isCompressibleFile('schema.sql'), true);
+  assert.equal(isCompressibleFile('video.mp4'), false);
+  assert.equal(isCompressibleFile('archive.zip'), false);
+});
+
+// Test 39: fflate SDP Compression & Stripping (Production Module)
+test('offlinePairing strips redundant SDP and round-trips fflate compressed offer', async () => {
+  const {
+    createOfflinePairingCode,
+    stripSdpForOffline,
+    encodeOfflineDescription,
+    decodeOfflineDescription
+  } = await import('../lib/webrtc/offlinePairing.ts');
+
+  const rawSdp = [
+    'v=0',
+    'o=- 12345 2 IN IP4 127.0.0.1',
+    's=-',
+    't=0 0',
+    'a=extmap-allow-mixed',
+    'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+    'c=IN IP4 0.0.0.0',
+    'a=ice-ufrag:ufrag123',
+    'a=ice-pwd:password1234567890',
+    'a=fingerprint:sha-256 AA:BB:CC:DD',
+    'a=setup:actpass',
+    'a=mid:0',
+    'a=sctp-port:5000',
+    'a=max-message-size:262144',
+    'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
+    'a=rtcp-fb:96 goog-remb'
+  ].join('\r\n');
+
+  const stripped = stripSdpForOffline(rawSdp);
+  assert.ok(!stripped.includes('extmap-allow-mixed'));
+  assert.ok(!stripped.includes('rtcp-fb'));
+  assert.ok(stripped.includes('a=ice-ufrag:ufrag123'));
+  assert.ok(stripped.includes('a=candidate:1 1 udp'));
+
+  const code = createOfflinePairingCode();
+  assert.match(code, /^\d{6}$/);
+
+  const encoded = encodeOfflineDescription({ type: 'offer', sdp: rawSdp }, code);
+  assert.ok(encoded.startsWith(`PB1:${code}:`));
+
+  const decoded = decodeOfflineDescription(encoded, code);
+  assert.equal(decoded.pairingCode, code);
+  assert.equal(decoded.description.type, 'offer');
+  assert.ok(decoded.description.sdp.includes('a=ice-ufrag:ufrag123'));
+
+  assert.throws(() => decodeOfflineDescription(encoded, '000000'), /does not match/);
+});
+
+// Test 40: Zero-Knowledge Discovery Hash, ECDH + AES-256-GCM, and Chunk Framing
+test('zero-knowledge secret hashing, ECDH AES-256-GCM encryption, and frame packing round-trip', async () => {
+  const cryptoMod = await import('../lib/crypto/sessionCrypto.ts');
+  const codecMod = await import('../lib/webrtc/frameCodec.ts');
+
+  const secret = cryptoMod.generateSessionSecret();
+  assert.ok(cryptoMod.isZeroKnowledgeSecret(secret));
+
+  const hash1 = await cryptoMod.deriveDiscoveryHash(secret);
+  const hash2 = await cryptoMod.deriveDiscoveryHash(secret);
+  assert.match(hash1, /^[a-f0-9]{64}$/);
+  assert.equal(hash1, hash2);
+  assert.notEqual(hash1, secret);
+
+  const deepLink = cryptoMod.buildReceiverDeepLink('https://sharebridge.my.id', secret);
+  const parsed = cryptoMod.parseJoinInput(deepLink);
+  assert.equal(parsed.kind, 'secret');
+  if (parsed.kind === 'secret') assert.equal(parsed.secret, secret);
+
+  // ECDH P-256 key derivation + AES-256-GCM chunk encryption
+  const alice = await cryptoMod.generateEcdhKeyPair();
+  const bob = await cryptoMod.generateEcdhKeyPair();
+  const alicePub = await cryptoMod.importEcdhPublicKey(await cryptoMod.exportPublicKeyJwk(alice.publicKey));
+  const bobPub = await cryptoMod.importEcdhPublicKey(await cryptoMod.exportPublicKeyJwk(bob.publicKey));
+
+  const keyA = await cryptoMod.deriveSessionAesKey(alice.privateKey, bobPub, secret);
+  const keyB = await cryptoMod.deriveSessionAesKey(bob.privateKey, alicePub, secret);
+
+  const raw = new TextEncoder().encode('AlterSend + ShareBridge encrypted payload check');
+  const digest = await cryptoMod.sha256Bytes(raw);
+  const encrypted = await cryptoMod.encryptFramePayload(keyA, raw, 2, 42);
+  const frame = codecMod.packChunkFrame({
+    isCompressed: false,
+    isEncrypted: true,
+    streamId: 2,
+    fileIndex: 0,
+    rawOffset: 1024,
+    rawLength: raw.byteLength,
+    sha256: digest,
+    payload: encrypted
+  });
+
+  const unpacked = codecMod.unpackChunkFrame(frame);
+  assert.equal(unpacked.header.isEncrypted, true);
+  assert.equal(unpacked.header.streamId, 2);
+  assert.equal(unpacked.header.rawOffset, 1024);
+
+  const decrypted = await cryptoMod.decryptFramePayload(keyB, unpacked.payload);
+  assert.equal(new TextDecoder().decode(decrypted), 'AlterSend + ShareBridge encrypted payload check');
+});
+
+// Test 41: Server Constant-Time Token Hashing & Session Key Normalization (Production Module)
+test('server security module enforces constant-time SHA-256 verification and key normalization', async () => {
+  const source = (await readFile(new URL('../lib/server/security.ts', import.meta.url), 'utf8'))
+    .replace(/^import 'server-only';\r?\n/, '')
+    .replace("import { incrementWithTtl } from './store';", 'const incrementWithTtl = async () => 1;');
+  const javascript = ts.transpile(source, {
+    module: ts.ModuleKind.ES2022,
+    target: ts.ScriptTarget.ES2022
+  });
+  const sec = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+
+  const token = sec.createSecret();
+  const tokenHash = sec.hashSecret(token);
+  assert.match(tokenHash, /^[a-f0-9]{64}$/);
+  assert.equal(sec.safeSecretEquals(token, tokenHash), true);
+  assert.equal(sec.safeSecretEquals(`${token}x`, tokenHash), false);
+  assert.equal(sec.safeSecretEquals('', tokenHash), false);
+
+  assert.equal(sec.normalizeSessionKey('438-639'), '438639');
+  assert.equal(sec.normalizeSessionKey(tokenHash.toUpperCase()), tokenHash);
+});

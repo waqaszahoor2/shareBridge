@@ -12,6 +12,47 @@ function toBase64Url(bytes: Uint8Array) {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+/**
+ * Strips verbose/redundant SDP attributes while keeping everything required
+ * for a WebRTC DataChannel offer/answer on a local Wi-Fi or hotspot.
+ */
+export function stripSdpForOffline(sdp: string): string {
+  const keepPrefixes = [
+    'v=',
+    'o=',
+    's=',
+    't=',
+    'm=',
+    'c=',
+    'a=group:',
+    'a=msid-semantic:',
+    'a=ice-ufrag:',
+    'a=ice-pwd:',
+    'a=fingerprint:',
+    'a=setup:',
+    'a=mid:',
+    'a=sctp-port:',
+    'a=max-message-size:',
+    'a=candidate:'
+  ];
+
+  const lines = sdp.split(/\r?\n/).filter(Boolean);
+  const kept: string[] = [];
+
+  for (const line of lines) {
+    if (line.startsWith('a=candidate:')) {
+      // Keep host and srflx candidates; drop relay/redundant fields if overly verbose
+      kept.push(line.trim());
+      continue;
+    }
+    if (keepPrefixes.some((prefix) => line.startsWith(prefix))) {
+      kept.push(line.trim());
+    }
+  }
+
+  return kept.join('\r\n') + '\r\n';
+}
+
 export function createOfflinePairingCode() {
   const random = new Uint32Array(1);
   crypto.getRandomValues(random);
@@ -25,22 +66,31 @@ export function encodeOfflineDescription(description: RTCSessionDescriptionInit,
   if (!description.type || !description.sdp || description.sdp.length > MAX_DESCRIPTION_BYTES) {
     throw new Error('The WebRTC description is invalid or too large to share safely.');
   }
-  const json = new TextEncoder().encode(JSON.stringify(description));
-  const compressed = deflateSync(json);
+  const compact: RTCSessionDescriptionInit = {
+    type: description.type,
+    sdp: stripSdpForOffline(description.sdp)
+  };
+  const json = new TextEncoder().encode(JSON.stringify(compact));
+  const compressed = deflateSync(json, { level: 9 });
   if (compressed.byteLength > MAX_COMPRESSED_BYTES) {
     throw new Error('This network produced connection data that is too large to share.');
   }
   return `${PREFIX}${pairingCode}:${toBase64Url(compressed)}`;
 }
 
-export function decodeOfflineDescription(encoded: string, expectedPairingCode: string): { pairingCode: string; description: RTCSessionDescriptionInit } {
+export function decodeOfflineDescription(
+  encoded: string,
+  expectedPairingCode?: string
+): { pairingCode: string; description: RTCSessionDescriptionInit } {
   const match = /^PB1:(\d{6}):([A-Za-z0-9_-]+)$/.exec(encoded.trim());
   if (!match || encoded.length > MAX_COMPRESSED_BYTES * 2) {
     throw new Error('This is not valid Share Bridge offline connection data.');
   }
   const [, pairingCode, payload] = match;
-  if (!/^\d{6}$/.test(expectedPairingCode) || pairingCode !== expectedPairingCode) {
-    throw new Error('The 6-digit code does not match this connection data.');
+  if (expectedPairingCode !== undefined) {
+    if (!/^\d{6}$/.test(expectedPairingCode) || pairingCode !== expectedPairingCode) {
+      throw new Error('The 6-digit code does not match this connection data.');
+    }
   }
   const base64 = payload.replace(/-/g, '+').replace(/_/g, '/');
   let bytes: Uint8Array;

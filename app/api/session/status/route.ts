@@ -1,4 +1,4 @@
-import { enforceRateLimit, isSameOrigin, noStoreJson, normalizeCode, safeSecretEquals, SESSION_TTL_SECONDS } from '@/lib/server/security';
+import { enforceRateLimit, isSameOrigin, noStoreJson, normalizeSessionKey, safeSecretEquals, SESSION_TTL_SECONDS } from '@/lib/server/security';
 import { del, get, hasRedis, put } from '@/lib/server/store';
 import type { PeerRole } from '@/lib/types';
 
@@ -9,7 +9,7 @@ export const revalidate = 0;
 export async function GET(request: Request) {
   try {
     const { searchParams } = new URL(request.url);
-    const code = normalizeCode(searchParams.get('code'));
+    const code = normalizeSessionKey(searchParams.get('code'));
     const role = searchParams.get('role') === 'sender' || searchParams.get('role') === 'receiver' ? (searchParams.get('role') as PeerRole) : null;
     const token = searchParams.get('token') || '';
 
@@ -105,7 +105,7 @@ export async function POST(request: Request) {
       return noStoreJson({ success: false, error: 'Invalid JSON' }, { status: 400 });
     }
 
-    const code = normalizeCode(body.code);
+    const code = normalizeSessionKey(body.code);
     const role = body.role === 'sender' || body.role === 'receiver' ? body.role : null;
     const token = typeof body.token === 'string' ? body.token : '';
     const action = body.action || 'get';

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { PeerRole, SignalMessage, SignalType } from '@/lib/types';
-import { enforceRateLimit, isSameOrigin, noStoreJson, normalizeCode, SESSION_TTL_SECONDS } from '@/lib/server/security';
-import { get, hasRedis, incrementWithTtl, pushSignal, readSignals } from '@/lib/server/store';
+import { enforceRateLimit, isSameOrigin, noStoreJson, normalizeSessionKey, SESSION_TTL_SECONDS } from '@/lib/server/security';
+import { hasRedis, incrementWithTtl, pushSignal, readSignals } from '@/lib/server/store';
 import { authenticateSignal } from '@/lib/server/signalAuth';
 import { emitSignal } from '@/lib/server/signalRealtime';
 
@@ -9,7 +9,7 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
-const allowedTypes = new Set<SignalType>(['offer', 'answer', 'ice']);
+const allowedTypes = new Set<SignalType>(['offer', 'answer', 'ice', 'parallel-offer', 'parallel-answer', 'parallel-ice']);
 
 type SignalBody = {
   action?: 'send' | 'poll';
@@ -63,7 +63,7 @@ export async function POST(request: Request) {
     return noStoreJson({ success: false, error: 'Invalid request body.' }, { status: 400 });
   }
 
-  const code = normalizeCode(body.code);
+  const code = normalizeSessionKey(body.code);
   const role = body.role === 'sender' || body.role === 'receiver' ? body.role : null;
   const token = typeof body.token === 'string' ? body.token : '';
 

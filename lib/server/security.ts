@@ -17,6 +17,13 @@ export function normalizeTransferCode(value: unknown): string {
 
 export const normalizeCode = normalizeTransferCode;
 
+export function normalizeSessionKey(value: unknown): string {
+  if (typeof value !== 'string' && typeof value !== 'number') return '';
+  const raw = String(value).trim();
+  if (/^[a-f0-9]{64}$/i.test(raw)) return raw.toLowerCase();
+  return normalizeTransferCode(raw);
+}
+
 export function createSecret(): string {
   return randomBytes(32).toString('base64url');
 }

@@ -33,3 +33,11 @@ yarn-error.log*
 tsconfig.tsbuildinfo
 AGENTS.md
 CLAUDE.md
+.agents/
+.agents_skills_init
+.claude/
+
+# Playwright artifacts
+test-results/
+playwright-report/
+blob-report/

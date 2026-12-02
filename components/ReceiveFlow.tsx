@@ -3,10 +3,32 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { safeFileName } from '@/lib/client/files';
-import { normalizeTransferCode } from '@/lib/utils/transferCode';
-import { getSessionStatus, joinTransferSession, releaseTransferSession, sendSignal, startSessionStatusPolling, startSignalSubscription } from '@/lib/client/signaling';
+import { readSettings } from '@/lib/client/settings';
+import {
+  ackPairedInvite,
+  getSessionStatus,
+  joinTransferSession,
+  pollPairedInvites,
+  releaseTransferSession,
+  sendSignal,
+  startSessionStatusPolling,
+  startSignalSubscription
+} from '@/lib/client/signaling';
 import { ACK_STEP } from '@/lib/webrtc/chunkTransfer';
-import { createPeerConnection, getIceRoute, prefetchIceServers } from '@/lib/webrtc/peerConnection';
+import { isChunkFrame } from '@/lib/webrtc/frameCodec';
+import { TransferWorkerBridge } from '@/lib/webrtc/workerBridge';
+import {
+  buildCheckpointKey,
+  deleteTransferCheckpoint,
+  getTransferCheckpoint,
+  saveTransferCheckpoint
+} from '@/lib/webrtc/checkpointStore';
+import {
+  createPeerConnection,
+  getIceRoute,
+  isRelayDisabledErrorReasons,
+  prefetchIceServers
+} from '@/lib/webrtc/peerConnection';
 import { sendControl } from '@/lib/webrtc/dataChannel';
 import { triggerFileDownload, validateIncomingManifest } from '@/lib/webrtc/receiver';
 import { checkBrowserCapabilities } from '@/lib/client/capability';
@@ -14,12 +36,32 @@ import { clearSessionSnapshot, readSessionSnapshot, writeSessionSnapshot } from 
 import { recordTransferHistory } from '@/lib/client/history';
 import { useWakeLock } from '@/lib/client/useWakeLock';
 import { downloadFilesAsZip } from '@/lib/webrtc/zip';
-import type { FileMeta, SignalMessage, TransferState } from '@/lib/types';
+import {
+  deriveDiscoveryHash,
+  deriveSessionAesKey,
+  exportPublicKeyJwk,
+  generateEcdhKeyPair,
+  importEcdhPublicKey,
+  parseJoinInput
+} from '@/lib/crypto/sessionCrypto';
+import {
+  computePairDiscoveryHash,
+  decryptPairInvite,
+  getOrCreateDeviceIdentity,
+  listPairedDevices,
+  savePairedDevice,
+  signDeviceChallenge,
+  verifyDeviceChallenge,
+  type LocalDeviceIdentity,
+  type PairedDevice
+} from '@/lib/crypto/devicePairing';
+import type { FileMeta, IceRouteType, SignalMessage, TransferState } from '@/lib/types';
 
 import ConnectionStatus from './ConnectionStatus';
 import ErrorMessage from './ErrorMessage';
 import FileMetadata from './FileMetadata';
 import FilePreview from './FilePreview';
+import { IconArrowLeft, IconCheck, IconCopy, IconDevices, IconDownload, IconFolder } from './Icons';
 import ReceiverJoin from './ReceiverJoin';
 import ToastNotification, { ToastMessage } from './ToastNotification';
 import TransferProgress from './TransferProgress';
@@ -27,11 +69,12 @@ import WorkflowSidebar from './WorkflowSidebar';
 
 type WriterLike = {
   write(data: ArrayBuffer): Promise<void>;
+  seek?(position: number): Promise<void>;
   close(): Promise<void>;
 };
 
 type FileHandleLike = {
-  createWritable(): Promise<WriterLike>;
+  createWritable(options?: { keepExistingData?: boolean }): Promise<WriterLike>;
   getFile(): Promise<Blob>;
 };
 
@@ -44,6 +87,8 @@ type PreparedStorage = {
   writer: WriterLike;
   getFile: () => Promise<Blob>;
   saveDirectly: boolean;
+  opfsTempName?: string;
+  existingBytes: number;
   cleanup?: () => Promise<void>;
 };
 
@@ -52,7 +97,12 @@ type ActiveFile = {
   storagePromise: Promise<PreparedStorage | null>;
   chunks: ArrayBuffer[];
   received: number;
+  maxWrittenEnd: number;
   nextAck: number;
+  lastCheckpointAt: number;
+  endReceived: boolean;
+  expectedFinalSize: number;
+  finalized: boolean;
 };
 
 type ReceivedDownload = {
@@ -61,8 +111,17 @@ type ReceivedDownload = {
   blob: Blob;
 };
 
+type IncomingPairInvite = {
+  pairHash: string;
+  peerDevice: PairedDevice;
+  fromDeviceName: string;
+  sessionSecret: string;
+  files: { name: string; size: number }[];
+};
+
 const MAX_IN_MEMORY_FILE_SIZE = 128 * 1024 * 1024;
 const STORAGE_KEY = 'peerbridge_receiver_session';
+const CHECKPOINT_INTERVAL_BYTES = 256 * 1024;
 
 async function uniqueFileHandle(directory: DirectoryHandleLike, originalName: string) {
   const safe = safeFileName(originalName);
@@ -101,6 +160,50 @@ export default function ReceiveFlow() {
   const [receivedDownloads, setReceivedDownloads] = useState<ReceivedDownload[]>([]);
   const [isZipping, setIsZipping] = useState(false);
   const [copiedFile, setCopiedFile] = useState<string | null>(null);
+  const [iceRoute, setIceRoute] = useState<IceRouteType>('unknown');
+  const [rttMs, setRttMs] = useState<number | undefined>(undefined);
+  const [activeStreams, setActiveStreams] = useState(1);
+  const [pairedInvites, setPairedInvites] = useState<IncomingPairInvite[]>([]);
+  const [remotePeerDevice, setRemotePeerDevice] = useState<PairedDevice | null>(null);
+  const [pairSaved, setPairSaved] = useState(false);
+
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const parallelPcsRef = useRef<Record<number, { pc: RTCPeerConnection; channel: RTCDataChannel; pendingIce: RTCIceCandidateInit[] }>>({});
+  const channelRef = useRef<RTCDataChannel | null>(null);
+  const controlChannelRef = useRef<RTCDataChannel | null>(null);
+  const workerBridgeRef = useRef<TransferWorkerBridge | null>(null);
+  const localIdentityRef = useRef<LocalDeviceIdentity | null>(null);
+  const stopPollRef = useRef<null | (() => void)>(null);
+  const stopStatusPollRef = useRef<null | (() => void)>(null);
+  const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const directoryRef = useRef<DirectoryHandleLike | null>(null);
+  const activeFilesMapRef = useRef<Record<string, ActiveFile>>({});
+  const writeChainRef = useRef<Promise<void>>(Promise.resolve());
+  const totalReceivedRef = useRef(0);
+  const startedAtRef = useRef(0);
+  const lastUiRef = useRef(0);
+  const cancelledRef = useRef(false);
+  const stateRef = useRef<TransferState>('idle');
+  const incomingRef = useRef<FileMeta[]>([]);
+  const totalBytesRef = useRef(0);
+  const codeRef = useRef<string>('');
+  const sessionIdRef = useRef<string>('');
+  const sessionSecretRef = useRef<string>('');
+  const receiverIdRef = useRef<string>('');
+  const resumeTokenRef = useRef<string>('');
+  const connectionTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const statsIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const rtcInitiatedRef = useRef(false);
+  const resumeOffsetsRef = useRef<Record<string, number>>({});
+
+  const totalBytes = useMemo(() => incoming.reduce((sum, file) => sum + file.size, 0), [incoming]);
+  const totalProgress = totalBytes ? Math.min(100, (totalReceived / totalBytes) * 100) : 0;
+  useWakeLock(state === 'transferring');
+
+  function updateState(nextState: TransferState) {
+    stateRef.current = nextState;
+    setState(nextState);
+  }
 
   async function handleCopyText(text: string, filename: string) {
     try {
@@ -119,7 +222,7 @@ export default function ReceiveFlow() {
       }
 
       setCopiedFile(filename);
-      setToast({ id: Date.now().toString(), type: 'success', text: `✓ Copied "${filename}" to clipboard!` });
+      setToast({ id: Date.now().toString(), type: 'success', text: `Copied "${filename}" to clipboard.` });
       setTimeout(() => setCopiedFile(null), 3000);
     } catch {
       setToast({ id: Date.now().toString(), type: 'error', text: 'Failed to copy text. Please select text manually.' });
@@ -140,40 +243,64 @@ export default function ReceiveFlow() {
     }
   }
 
-  const pcRef = useRef<RTCPeerConnection | null>(null);
-  const channelRef = useRef<RTCDataChannel | null>(null);
-  const controlChannelRef = useRef<RTCDataChannel | null>(null);
-  const stopPollRef = useRef<null | (() => void)>(null);
-  const stopStatusPollRef = useRef<null | (() => void)>(null);
-  const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
-  const directoryRef = useRef<DirectoryHandleLike | null>(null);
-  const activeRef = useRef<ActiveFile | null>(null);
-  const writeChainRef = useRef<Promise<void>>(Promise.resolve());
-  const totalReceivedRef = useRef(0);
-  const startedAtRef = useRef(0);
-  const lastUiRef = useRef(0);
-  const cancelledRef = useRef(false);
-  const stateRef = useRef<TransferState>('idle');
-  const incomingRef = useRef<FileMeta[]>([]);
-  const totalBytesRef = useRef(0);
-  const codeRef = useRef<string>('');
-  const receiverIdRef = useRef<string>('');
-  const resumeTokenRef = useRef<string>('');
-  const connectionTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const rtcInitiatedRef = useRef(false);
-
-  const totalBytes = useMemo(() => incoming.reduce((sum, file) => sum + file.size, 0), [incoming]);
-  const totalProgress = totalBytes ? Math.min(100, (totalReceived / totalBytes) * 100) : 0;
-  useWakeLock(state === 'transferring');
-
-  function updateState(nextState: TransferState) {
-    stateRef.current = nextState;
-    setState(nextState);
-  }
-
   useEffect(() => {
     prefetchIceServers();
+    const settings = readSettings();
+    void getOrCreateDeviceIdentity(settings.deviceName || undefined)
+      .then((id) => {
+        localIdentityRef.current = id;
+      })
+      .catch(() => undefined);
   }, []);
+
+  // Poll paired devices inbox while idle
+  useEffect(() => {
+    if (state !== 'idle') return;
+    let active = true;
+
+    const checkPairedInbox = async () => {
+      try {
+        const identity = localIdentityRef.current || (await getOrCreateDeviceIdentity());
+        localIdentityRef.current = identity;
+        const peers = await listPairedDevices();
+        if (!peers.length || !active) return;
+
+        const pairMap = new Map<string, PairedDevice>();
+        const hashes: string[] = [];
+        for (const peer of peers) {
+          const h = await computePairDiscoveryHash(identity.fingerprint, peer.fingerprint);
+          pairMap.set(h, peer);
+          hashes.push(h);
+        }
+        const res = await pollPairedInvites(hashes);
+        if (!active || !res.invites?.length) return;
+
+        const decryptedList: IncomingPairInvite[] = [];
+        for (const item of res.invites) {
+          const peer = pairMap.get(item.pairHash);
+          if (!peer) continue;
+          try {
+            const payload = await decryptPairInvite(identity, peer, item.encryptedInvite);
+            decryptedList.push({
+              pairHash: item.pairHash,
+              peerDevice: peer,
+              fromDeviceName: payload.fromDeviceName || peer.deviceName,
+              sessionSecret: payload.sessionSecret,
+              files: payload.files || []
+            });
+          } catch {}
+        }
+        if (active) setPairedInvites(decryptedList);
+      } catch {}
+    };
+
+    void checkPairedInbox();
+    const timer = setInterval(() => void checkPairedInbox(), 3_000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [state]);
 
   useEffect(() => {
     stateRef.current = state;
@@ -197,11 +324,12 @@ export default function ReceiveFlow() {
 
     const handleVisibilityChange = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        if (stateRef.current === 'waiting-for-sender-approval' && codeRef.current && resumeTokenRef.current) {
-          getSessionStatus({ code: codeRef.current, role: 'receiver', token: resumeTokenRef.current })
+        const sessionKey = sessionIdRef.current || codeRef.current;
+        if (stateRef.current === 'waiting-for-sender-approval' && sessionKey && resumeTokenRef.current) {
+          getSessionStatus({ code: sessionKey, role: 'receiver', token: resumeTokenRef.current })
             .then((st) => {
               if (st.status === 'approved' || st.status === 'signaling' || st.status === 'connected') {
-                void initWebRTCConnection({ code: codeRef.current, token: resumeTokenRef.current });
+                void initWebRTCConnection({ code: sessionKey, token: resumeTokenRef.current });
               }
             })
             .catch(() => undefined);
@@ -212,9 +340,10 @@ export default function ReceiveFlow() {
 
     const handleBeforeUnload = () => {
       if (stateRef.current === 'waiting-for-sender-approval' || stateRef.current === 'joining') {
-        if (codeRef.current && resumeTokenRef.current) {
+        const sessionKey = sessionIdRef.current || codeRef.current;
+        if (sessionKey && resumeTokenRef.current) {
           const payload = JSON.stringify({
-            code: codeRef.current,
+            code: sessionKey,
             receiverId: receiverIdRef.current,
             resumeToken: resumeTokenRef.current
           });
@@ -227,23 +356,37 @@ export default function ReceiveFlow() {
     window.addEventListener('beforeunload', handleBeforeUnload);
 
     if (typeof window !== 'undefined' && caps.supported) {
-      const queryCode = new URL(window.location.href).searchParams.get('code') ?? '';
-      const normalizedQueryCode = normalizeTransferCode(queryCode);
-      const deepLinkCode = /^\d{6}$/.test(normalizedQueryCode) ? normalizedQueryCode : '';
-      if (deepLinkCode) {
-        void connectWithCode(deepLinkCode);
+      const url = new URL(window.location.href);
+      const queryCode = url.searchParams.get('code') ?? '';
+      const parsed = parseJoinInput(queryCode);
+      if (parsed.kind === 'secret') {
+        void connectWithCode(parsed.secret);
+      } else if (parsed.kind === 'short-code') {
+        void connectWithCode(parsed.shortCode);
       } else {
-      try {
-        const stored = readSessionSnapshot(STORAGE_KEY);
-        if (stored) {
-          const parsed = JSON.parse(stored) as { code: string; receiverId: string; resumeToken: string };
-          if (parsed.code && parsed.resumeToken) {
-            receiverIdRef.current = parsed.receiverId || '';
-            resumeTokenRef.current = parsed.resumeToken || '';
-            void connectWithCode(parsed.code, parsed.receiverId, parsed.resumeToken);
+        try {
+          const stored = readSessionSnapshot(STORAGE_KEY);
+          if (stored) {
+            const parsedStored = JSON.parse(stored) as {
+              code: string;
+              sessionId?: string;
+              sessionSecret?: string;
+              receiverId: string;
+              resumeToken: string;
+            };
+            if (parsedStored.code && parsedStored.resumeToken) {
+              receiverIdRef.current = parsedStored.receiverId || '';
+              resumeTokenRef.current = parsedStored.resumeToken || '';
+              sessionIdRef.current = parsedStored.sessionId || '';
+              sessionSecretRef.current = parsedStored.sessionSecret || '';
+              void connectWithCode(
+                parsedStored.sessionSecret || parsedStored.code,
+                parsedStored.receiverId,
+                parsedStored.resumeToken
+              );
+            }
           }
-        }
-      } catch {}
+        } catch {}
       }
     }
 
@@ -258,13 +401,16 @@ export default function ReceiveFlow() {
     cancelledRef.current = true;
     if (connectionTimeoutRef.current) clearTimeout(connectionTimeoutRef.current);
     connectionTimeoutRef.current = null;
+    if (statsIntervalRef.current) clearInterval(statsIntervalRef.current);
+    statsIntervalRef.current = null;
 
     stopStatusPollRef.current?.();
     stopStatusPollRef.current = null;
 
-    if (releaseClaim && code && resumeTokenRef.current) {
+    const sessionKey = sessionIdRef.current || code;
+    if (releaseClaim && sessionKey && resumeTokenRef.current) {
       void releaseTransferSession({
-        code,
+        code: sessionKey,
         receiverId: receiverIdRef.current,
         resumeToken: resumeTokenRef.current
       });
@@ -276,25 +422,27 @@ export default function ReceiveFlow() {
     stopPollRef.current?.();
     stopPollRef.current = null;
     pendingIceRef.current = [];
-    try {
-      channelRef.current?.close();
-    } catch {}
-    try {
-      controlChannelRef.current?.close();
-    } catch {}
-    try {
-      pcRef.current?.close();
-    } catch {}
+
+    for (const entry of Object.values(parallelPcsRef.current)) {
+      try { entry.channel.close(); } catch {}
+      try { entry.pc.close(); } catch {}
+    }
+    parallelPcsRef.current = {};
+
+    try { channelRef.current?.close(); } catch {}
+    try { controlChannelRef.current?.close(); } catch {}
+    try { pcRef.current?.close(); } catch {}
+    workerBridgeRef.current?.dispose();
+    workerBridgeRef.current = null;
     channelRef.current = null;
     controlChannelRef.current = null;
     pcRef.current = null;
   }
 
   async function handleSignal(message: SignalMessage, session: { code: string; token: string }) {
-    const pc = pcRef.current;
-    if (!pc) return;
-
-    if (message.type === 'offer' && !pc.remoteDescription) {
+    if (message.type === 'offer') {
+      const pc = pcRef.current;
+      if (!pc || pc.remoteDescription) return;
       await pc.setRemoteDescription(message.payload as RTCSessionDescriptionInit);
       for (const candidate of pendingIceRef.current.splice(0)) {
         await pc.addIceCandidate(candidate).catch(() => undefined);
@@ -315,9 +463,71 @@ export default function ReceiveFlow() {
     }
 
     if (message.type === 'ice') {
+      const pc = pcRef.current;
+      if (!pc) return;
       const candidate = message.payload as RTCIceCandidateInit;
       if (pc.remoteDescription) await pc.addIceCandidate(candidate).catch(() => undefined);
       else pendingIceRef.current.push(candidate);
+      return;
+    }
+
+    if (message.type === 'parallel-offer') {
+      const payload = message.payload as { index: number; offer: RTCSessionDescriptionInit };
+      const idx = payload.index;
+      if (parallelPcsRef.current[idx]) return;
+
+      const pPc = await createPeerConnection();
+      const pChan = pPc.createDataChannel(`peerbridge-parallel-${idx}`, {
+        negotiated: true,
+        id: 10 + idx,
+        ordered: true
+      });
+      pChan.binaryType = 'arraybuffer';
+      parallelPcsRef.current[idx] = { pc: pPc, channel: pChan, pendingIce: [] };
+
+      pChan.onmessage = (event) => {
+        if (event.data instanceof ArrayBuffer && controlChannelRef.current) {
+          enqueueBinary(controlChannelRef.current, pChan, event.data);
+        }
+      };
+
+      pPc.onicecandidate = (event) => {
+        if (!event.candidate) return;
+        void sendSignal({
+          code: session.code,
+          role: 'receiver',
+          token: session.token,
+          type: 'parallel-ice',
+          payload: { index: idx, candidate: event.candidate.toJSON() }
+        }).catch(() => undefined);
+      };
+
+      await pPc.setRemoteDescription(payload.offer);
+      for (const cand of parallelPcsRef.current[idx].pendingIce.splice(0)) {
+        await pPc.addIceCandidate(cand).catch(() => undefined);
+      }
+      const pAnswer = await pPc.createAnswer();
+      await pPc.setLocalDescription(pAnswer);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      if (pPc.localDescription) {
+        await sendSignal({
+          code: session.code,
+          role: 'receiver',
+          token: session.token,
+          type: 'parallel-answer',
+          payload: { index: idx, answer: pPc.localDescription }
+        });
+      }
+      setActiveStreams(1 + Object.keys(parallelPcsRef.current).length);
+      return;
+    }
+
+    if (message.type === 'parallel-ice') {
+      const payload = message.payload as { index: number; candidate: RTCIceCandidateInit };
+      const entry = parallelPcsRef.current[payload.index];
+      if (!entry) return;
+      if (entry.pc.remoteDescription) await entry.pc.addIceCandidate(payload.candidate).catch(() => undefined);
+      else entry.pendingIce.push(payload.candidate);
     }
   }
 
@@ -328,10 +538,8 @@ export default function ReceiveFlow() {
     ) {
       try {
         directoryRef.current = await (window as unknown as { showDirectoryPicker: () => Promise<DirectoryHandleLike> }).showDirectoryPicker();
-        setToast({ id: Date.now().toString(), type: 'success', text: '✓ Save directory selected for disk streaming!' });
-      } catch {
-        // User cancelled
-      }
+        setToast({ id: Date.now().toString(), type: 'success', text: 'Save directory selected for direct disk streaming.' });
+      } catch {}
     }
   }
 
@@ -342,19 +550,25 @@ export default function ReceiveFlow() {
     setPeerStatus('Connecting WebRTC peer...');
 
     try {
+      workerBridgeRef.current = new TransferWorkerBridge();
       const pc = await createPeerConnection();
       pcRef.current = pc;
 
       connectionTimeoutRef.current = setTimeout(() => {
         if (stateRef.current === 'connecting' || stateRef.current === 'joining') {
+          const relayEnabled = readSettings().allowRelayFallback;
           cleanupConnection(true);
           updateState('failed');
           setError('WebRTC peer connection timed out after 90 seconds.');
-          setErrorReasons([
-            'Cross-network connections need a reachable TURN server when direct connectivity is blocked',
-            'Configure TURN_URLS and TURN_SECRET, or static NEXT_PUBLIC_TURN_* credentials, then redeploy',
-            'Check whether the TURN server allows UDP and TCP/TLS traffic'
-          ]);
+          setErrorReasons(
+            relayEnabled
+              ? [
+                  'Cross-network connections need a reachable TURN server when direct connectivity is blocked',
+                  'Configure TURN_URLS and TURN_SECRET, or static NEXT_PUBLIC_TURN_* credentials',
+                  'Check whether the TURN server allows UDP and TCP/TLS traffic'
+                ]
+              : isRelayDisabledErrorReasons()
+          );
         }
       }, 90_000);
 
@@ -378,18 +592,31 @@ export default function ReceiveFlow() {
           void getIceRoute(pc)
             .then((route) => {
               if (pcRef.current !== pc) return;
+              setIceRoute(route);
               setPeerStatus(
                 route === 'relay'
-                  ? 'TURN Relay · receiving'
+                  ? 'Encrypted Relay · receiving'
                   : route === 'lan'
                     ? 'Direct LAN · ultra fast'
                     : 'Direct P2P · receiving'
               );
             })
-            .catch((error) => {
-              console.warn('[WebRTC] Could not determine the selected ICE route.', error);
+            .catch(() => {
               if (pcRef.current === pc) setPeerStatus('Peer connected — receiving transfer stream');
             });
+
+          statsIntervalRef.current = setInterval(() => {
+            if (!pcRef.current) return;
+            void pcRef.current.getStats().then((stats) => {
+              for (const report of stats.values()) {
+                const pair = report as RTCIceCandidatePairStats & { selected?: boolean };
+                if (report.type === 'candidate-pair' && (pair.selected || pair.nominated) && typeof pair.currentRoundTripTime === 'number') {
+                  setRttMs(pair.currentRoundTripTime * 1000);
+                  break;
+                }
+              }
+            }).catch(() => undefined);
+          }, 2_000);
         }
         if (pc.connectionState === 'disconnected') {
           setPeerStatus('Reconnecting peer network...');
@@ -397,14 +624,18 @@ export default function ReceiveFlow() {
         if (pc.connectionState === 'failed') {
           setPeerStatus('Connection interrupted');
           if (!cancelledRef.current && stateRef.current !== 'completed') {
+            const relayEnabled = readSettings().allowRelayFallback;
             cleanupConnection(false);
             setState('failed');
-            setError('The WebRTC connection was interrupted.');
-            setErrorReasons([
-              'The direct network path failed and the TURN relay may be unavailable',
-              'Sender closed connection or device screen turned off',
-              'Configure a reachable TURN server with TURN_URLS and TURN_SECRET, or static NEXT_PUBLIC_TURN_* credentials'
-            ]);
+            setError('The WebRTC connection was interrupted. OPFS progress has been checkpointed for resume.');
+            setErrorReasons(
+              relayEnabled
+                ? [
+                    'The direct network path failed and the TURN relay may be unavailable',
+                    'Re-join the session to resume from the exact interrupted byte offset'
+                  ]
+                : isRelayDisabledErrorReasons()
+            );
           }
         }
       };
@@ -435,31 +666,59 @@ export default function ReceiveFlow() {
     }
   }
 
-  async function connectWithCode(targetCode: string, existingReceiverId?: string, existingResumeToken?: string) {
-    if (targetCode.length !== 6) return;
+  async function connectWithCode(rawJoinInput: string, existingReceiverId?: string, existingResumeToken?: string) {
+    const parsed = parseJoinInput(rawJoinInput);
+    if (parsed.kind === 'invalid') return;
+
     cleanupConnection(false);
-    setCode(targetCode);
     setError('');
     setErrorReasons([]);
     setState('joining');
-    setPeerStatus('Connecting to room...');
+    setPeerStatus('Connecting to session...');
     cancelledRef.current = false;
     rtcInitiatedRef.current = false;
+    setPairSaved(false);
+    setRemotePeerDevice(null);
 
     try {
-      const session = await joinTransferSession({
-        code: targetCode,
-        receiverId: existingReceiverId || receiverIdRef.current,
-        resumeToken: existingResumeToken || resumeTokenRef.current
-      });
+      let joinPayload: {
+        code?: string;
+        discoveryHash?: string;
+        receiverId?: string;
+        resumeToken?: string;
+      };
 
+      if (parsed.kind === 'secret') {
+        sessionSecretRef.current = parsed.secret;
+        const discoveryHash = await deriveDiscoveryHash(parsed.secret);
+        joinPayload = {
+          discoveryHash,
+          receiverId: existingReceiverId || receiverIdRef.current,
+          resumeToken: existingResumeToken || resumeTokenRef.current
+        };
+      } else {
+        sessionSecretRef.current = '';
+        setCode(parsed.shortCode);
+        joinPayload = {
+          code: parsed.shortCode,
+          receiverId: existingReceiverId || receiverIdRef.current,
+          resumeToken: existingResumeToken || resumeTokenRef.current
+        };
+      }
+
+      const session = await joinTransferSession(joinPayload);
+      const sessionKey = session.discoveryHash || session.sessionId || session.code;
+      sessionIdRef.current = sessionKey;
+      setCode(session.code);
       receiverIdRef.current = session.receiverId || '';
       resumeTokenRef.current = session.resumeToken || session.token || '';
 
       writeSessionSnapshot(
         STORAGE_KEY,
         JSON.stringify({
-          code: targetCode,
+          code: session.code,
+          sessionId: sessionKey,
+          sessionSecret: sessionSecretRef.current || undefined,
           receiverId: receiverIdRef.current,
           resumeToken: resumeTokenRef.current
         })
@@ -469,12 +728,12 @@ export default function ReceiveFlow() {
       setPeerStatus('Connected — waiting for sender approval');
 
       stopStatusPollRef.current = startSessionStatusPolling(
-        { code: targetCode, role: 'receiver', token: resumeTokenRef.current },
+        { code: sessionKey, role: 'receiver', token: resumeTokenRef.current },
         (status) => {
           if ((status === 'approved' || status === 'signaling' || status === 'connected') && !rtcInitiatedRef.current) {
             stopStatusPollRef.current?.();
             stopStatusPollRef.current = null;
-            void initWebRTCConnection({ code: targetCode, token: resumeTokenRef.current });
+            void initWebRTCConnection({ code: sessionKey, token: resumeTokenRef.current });
           } else if (status === 'declined' && stateRef.current !== 'declined') {
             cleanupConnection(true);
             setState('declined');
@@ -516,9 +775,8 @@ export default function ReceiveFlow() {
         stopPollRef.current = null;
       }
       setState('waiting-for-sender-approval');
-      setPeerStatus('Connected — waiting for sender approval');
+      setPeerStatus('Connected — negotiating ECDH encryption');
 
-      // Send receiver-ready acknowledgement to sender immediately!
       if (!sendControl(controlChannel, { kind: 'receiver-ready', receiverId: receiverIdRef.current })) {
         failIncomingTransfer(controlChannel, dataChannel, new Error('Could not acknowledge the peer connection.'));
       }
@@ -544,7 +802,7 @@ export default function ReceiveFlow() {
 
     controlChannel.onmessage = (event) => {
       if (typeof event.data === 'string') {
-        handleControlMessage(controlChannel, dataChannel, event.data);
+        void handleControlMessage(controlChannel, dataChannel, event.data);
       }
     };
     dataChannel.onmessage = (event) => {
@@ -552,7 +810,7 @@ export default function ReceiveFlow() {
     };
   }
 
-  function handleControlMessage(controlChannel: RTCDataChannel, dataChannel: RTCDataChannel, raw: string) {
+  async function handleControlMessage(controlChannel: RTCDataChannel, dataChannel: RTCDataChannel, raw: string) {
     if (raw.length > 100_000) return;
     try {
       const message = JSON.parse(raw) as {
@@ -561,7 +819,60 @@ export default function ReceiveFlow() {
         file?: FileMeta;
         fileId?: string;
         chunkSize?: number;
+        startOffset?: number;
+        finalBytes?: number;
+        publicKey?: JsonWebKey;
+        deviceId?: string;
+        deviceName?: string;
+        ecdsaPublicKey?: JsonWebKey;
+        signature?: string;
       };
+
+      if (message.kind === 'ecdh-init' && message.publicKey) {
+        const senderPub = await importEcdhPublicKey(message.publicKey);
+        const receiverPair = await generateEcdhKeyPair();
+        const aesKey = await deriveSessionAesKey(
+          receiverPair.privateKey,
+          senderPub,
+          sessionSecretRef.current || undefined
+        );
+        await workerBridgeRef.current?.setKey(aesKey);
+
+        if (message.deviceId && message.ecdsaPublicKey && message.signature) {
+          const valid = await verifyDeviceChallenge(
+            message.ecdsaPublicKey,
+            message.signature,
+            JSON.stringify(message.publicKey)
+          );
+          if (valid) {
+            setRemotePeerDevice({
+              deviceId: message.deviceId,
+              deviceName: message.deviceName || 'Sender Browser',
+              fingerprint: message.deviceId.slice(0, 16).toUpperCase(),
+              ecdhPublicKeyJwk: message.publicKey,
+              ecdsaPublicKeyJwk: message.ecdsaPublicKey,
+              pairedAt: Date.now(),
+              lastSeenAt: Date.now()
+            });
+          }
+        }
+
+        const pubJwk = await exportPublicKeyJwk(receiverPair.publicKey);
+        const identity = localIdentityRef.current;
+        const sig = identity
+          ? await signDeviceChallenge(identity.ecdsaPrivateKey, JSON.stringify(pubJwk)).catch(() => undefined)
+          : undefined;
+
+        sendControl(controlChannel, {
+          kind: 'ecdh-ack',
+          publicKey: pubJwk,
+          deviceId: identity?.deviceId,
+          deviceName: identity?.deviceName,
+          ecdsaPublicKey: identity?.ecdsaPublicKeyJwk,
+          signature: sig
+        });
+        return;
+      }
 
       if (message.kind === 'transfer-approved' || message.kind === 'manifest') {
         const files = validateIncomingManifest(message.files);
@@ -580,19 +891,51 @@ export default function ReceiveFlow() {
           );
         }
 
+        updateState('preparing-storage');
+        setPeerStatus('Checking OPFS checkpoints & preparing stream...');
+
+        const resumeOffsets: Record<string, number> = {};
+        let alreadyReceivedTotal = 0;
+
+        if (supportsOriginPrivateFileSystem()) {
+          for (const file of files) {
+            if (file.isStreamedZip) continue;
+            const checkpoint = await getTransferCheckpoint(file.name, file.size);
+            if (checkpoint && checkpoint.flushedByteOffset > 0 && checkpoint.flushedByteOffset < file.size) {
+              try {
+                const storage = navigator.storage as StorageManager & {
+                  getDirectory: () => Promise<DirectoryHandleLike>;
+                };
+                const root = await storage.getDirectory();
+                const handle = await root.getFileHandle(checkpoint.opfsTempName, { create: false });
+                const existingBlob = await handle.getFile();
+                const usableOffset = Math.min(checkpoint.flushedByteOffset, existingBlob.size);
+                if (usableOffset > 0) {
+                  resumeOffsets[file.id] = usableOffset;
+                  alreadyReceivedTotal += usableOffset;
+                  sendControl(controlChannel, {
+                    kind: 'resume-from',
+                    fileId: file.id,
+                    byteOffset: usableOffset,
+                    command: `RESUME_FROM:${usableOffset}`
+                  });
+                }
+              } catch {}
+            }
+          }
+        }
+
+        resumeOffsetsRef.current = resumeOffsets;
         startedAtRef.current = performance.now();
         lastUiRef.current = performance.now();
-        totalReceivedRef.current = 0;
+        totalReceivedRef.current = alreadyReceivedTotal;
+        setTotalReceived(alreadyReceivedTotal);
 
-        updateState('preparing-storage');
-        setPeerStatus('Preparing storage & streaming files...');
-
-        // Send automatic manifest-ready response back to sender
-        if (!sendControl(controlChannel, { kind: 'manifest-ready' })) {
+        if (!sendControl(controlChannel, { kind: 'manifest-ready', resumeOffsets })) {
           throw new Error('Could not confirm the transfer manifest because the connection closed.');
         }
         updateState('transferring');
-        setPeerStatus('Receiving files...');
+        setPeerStatus(alreadyReceivedTotal > 0 ? 'Resuming encrypted transfer...' : 'Receiving files...');
         return;
       }
 
@@ -601,51 +944,35 @@ export default function ReceiveFlow() {
         const meta = incomingRef.current.find((file) => file.id === message.file?.id);
         if (!meta) throw new Error('Sender started a file that was not in the approved transfer list.');
         setActiveFileName(meta.name);
-        const storagePromise = prepareStorage(meta);
-        activeRef.current = { meta, storagePromise, chunks: [], received: 0, nextAck: ACK_STEP };
+        const startOffset = Math.max(0, message.startOffset ?? resumeOffsetsRef.current[meta.id] ?? 0);
+        const storagePromise = prepareStorage(meta, startOffset > 0);
+        activeFilesMapRef.current[meta.id] = {
+          meta,
+          storagePromise,
+          chunks: [],
+          received: startOffset,
+          maxWrittenEnd: startOffset,
+          nextAck: startOffset + ACK_STEP,
+          lastCheckpointAt: startOffset,
+          endReceived: false,
+          expectedFinalSize: meta.size,
+          finalized: false
+        };
         return;
       }
 
       if (message.kind === 'file-end' && message.fileId) {
-        const context = activeRef.current;
+        const context = activeFilesMapRef.current[message.fileId];
         if (!context) return;
-        if (context.meta.id !== message.fileId) {
-          throw new Error('Sender ended a different file than the one currently being received.');
-        }
-        activeRef.current = null;
+        const expectedSize = context.meta.isStreamedZip && typeof message.finalBytes === 'number'
+          ? message.finalBytes
+          : context.meta.size;
+
+        context.endReceived = true;
+        context.expectedFinalSize = expectedSize;
+
         writeChainRef.current = writeChainRef.current.then(async () => {
-          if (context.received !== context.meta.size) throw new Error('Received file size mismatch.');
-
-          const storage = await context.storagePromise;
-          if (storage) await storage.writer.close();
-          const blob = storage
-            ? await storage.getFile()
-            : new Blob(context.chunks, { type: context.meta.type });
-          if (context.meta.size <= 500_000) {
-            try {
-              const text = await blob.text();
-              if (text && !/[\x00-\x08\x0E-\x1F]/.test(text.slice(0, 200))) {
-                setReceivedTexts((prev) => ({ ...prev, [context.meta.name]: text }));
-              }
-            } catch {}
-          }
-
-          if (storage?.saveDirectly) {
-            // The selected destination folder already contains the saved file.
-          } else {
-            setReceivedDownloads((files) => [
-              ...files.filter((file) => file.id !== context.meta.id),
-              { id: context.meta.id, name: context.meta.name, blob }
-            ]);
-            triggerFileDownload(blob, context.meta.name);
-            await storage?.cleanup?.();
-          }
-          if (controlChannel.readyState === 'open') {
-            if (!sendControl(controlChannel, { kind: 'chunk-ack', fileId: context.meta.id, receivedBytes: context.received }) ||
-                !sendControl(controlChannel, { kind: 'file-saved', fileId: context.meta.id })) {
-              throw new Error('The connection closed before the saved file could be acknowledged.');
-            }
-          }
+          await maybeFinalizeFile(controlChannel, context);
         }).catch((cause) => {
           failIncomingTransfer(controlChannel, dataChannel, cause instanceof Error ? cause : new Error('Could not finish saving the received file.'));
         });
@@ -664,14 +991,14 @@ export default function ReceiveFlow() {
           updateState('completed');
           setPeerStatus('Transfer completed');
           clearSessionSnapshot(STORAGE_KEY);
-          // Purge room keys from Upstash Redis immediately on completion
+          const sessionKey = sessionIdRef.current || code;
           void releaseTransferSession({
-            code,
+            code: sessionKey,
             receiverId: receiverIdRef.current,
             resumeToken: resumeTokenRef.current,
             purge: true
           });
-          setToast({ id: Date.now().toString(), type: 'success', text: 'All files received and saved!' });
+          setToast({ id: Date.now().toString(), type: 'success', text: 'All files received and verified.' });
         });
         return;
       }
@@ -697,14 +1024,15 @@ export default function ReceiveFlow() {
     return typeof storage?.getDirectory === 'function';
   }
 
-  async function prepareStorage(meta: FileMeta): Promise<PreparedStorage | null> {
+  async function prepareStorage(meta: FileMeta, resumeExisting = false): Promise<PreparedStorage | null> {
     const dir = directoryRef.current;
     if (dir) {
       const handle = await uniqueFileHandle(dir, meta.name);
       return {
-        writer: await handle.createWritable(),
+        writer: await handle.createWritable({ keepExistingData: resumeExisting }),
         getFile: () => handle.getFile(),
-        saveDirectly: true
+        saveDirectly: true,
+        existingBytes: 0
       };
     }
 
@@ -713,12 +1041,15 @@ export default function ReceiveFlow() {
         getDirectory: () => Promise<DirectoryHandleLike>;
       };
       const root = await storage.getDirectory();
-      const temporaryName = `peerbridge-${crypto.randomUUID()}`;
+      const checkpoint = resumeExisting ? await getTransferCheckpoint(meta.name, meta.size) : null;
+      const temporaryName = checkpoint?.opfsTempName || `peerbridge-${crypto.randomUUID()}`;
       const handle = await root.getFileHandle(temporaryName, { create: true });
       return {
-        writer: await handle.createWritable(),
+        writer: await handle.createWritable({ keepExistingData: Boolean(checkpoint) }),
         getFile: () => handle.getFile(),
         saveDirectly: false,
+        opfsTempName: temporaryName,
+        existingBytes: checkpoint?.flushedByteOffset ?? 0,
         cleanup: () => root.removeEntry?.(temporaryName) ?? Promise.resolve()
       };
     }
@@ -732,57 +1063,151 @@ export default function ReceiveFlow() {
     return null;
   }
 
-  function enqueueBinary(controlChannel: RTCDataChannel, dataChannel: RTCDataChannel, buffer: ArrayBuffer) {
-    const context = activeRef.current;
-    if (!context || stateRef.current !== 'transferring') return;
-
-    context.received += buffer.byteLength;
-    if (context.received > context.meta.size) {
-      failIncomingTransfer(controlChannel, dataChannel, new Error(`Received more data than expected for "${context.meta.name}".`));
-      return;
+  async function maybeFinalizeFile(controlChannel: RTCDataChannel, context: ActiveFile) {
+    if (context.finalized || !context.endReceived) return;
+    if (context.received < context.expectedFinalSize) return;
+    if (context.received > context.expectedFinalSize) {
+      throw new Error(`Received file size mismatch (${context.received} vs ${context.expectedFinalSize}).`);
     }
-    totalReceivedRef.current += buffer.byteLength;
-    const receivedAt = context.received;
+
+    context.finalized = true;
+    delete activeFilesMapRef.current[context.meta.id];
+
+    const storage = await context.storagePromise;
+    if (storage) await storage.writer.close();
+    const blob = storage
+      ? await storage.getFile()
+      : new Blob(context.chunks, { type: context.meta.type });
+
+    await deleteTransferCheckpoint(buildCheckpointKey(context.meta.name, context.meta.size));
+
+    if (!context.meta.isStreamedZip && context.meta.size <= 500_000) {
+      try {
+        const text = await blob.text();
+        if (text && !/[\x00-\x08\x0E-\x1F]/.test(text.slice(0, 200))) {
+          setReceivedTexts((prev) => ({ ...prev, [context.meta.name]: text }));
+        }
+      } catch {}
+    }
+
+    if (!storage?.saveDirectly) {
+      const downloadableBlob =
+        storage && blob.size <= 32 * 1024 * 1024
+          ? new Blob([await blob.arrayBuffer()], { type: context.meta.type })
+          : blob;
+      setReceivedDownloads((files) => [
+        ...files.filter((file) => file.id !== context.meta.id),
+        { id: context.meta.id, name: context.meta.name, blob: downloadableBlob }
+      ]);
+      triggerFileDownload(downloadableBlob, context.meta.name);
+      if (storage && blob.size <= 32 * 1024 * 1024) {
+        await storage.cleanup?.();
+      } else if (storage?.cleanup) {
+        const cleanupFn = storage.cleanup;
+        setTimeout(() => void cleanupFn().catch(() => undefined), 60_000);
+      }
+    }
+
+    if (controlChannel.readyState === 'open') {
+      if (
+        !sendControl(controlChannel, { kind: 'chunk-ack', fileId: context.meta.id, receivedBytes: context.received }) ||
+        !sendControl(controlChannel, { kind: 'file-saved', fileId: context.meta.id })
+      ) {
+        throw new Error('The connection closed before the saved file could be acknowledged.');
+      }
+    }
+  }
+
+  function enqueueBinary(controlChannel: RTCDataChannel, dataChannel: RTCDataChannel, buffer: ArrayBuffer) {
+    if (stateRef.current !== 'transferring') return;
 
     writeChainRef.current = writeChainRef.current.then(async () => {
+      let fileIndex = 0;
+      let rawOffset: number | undefined;
+      let rawBuffer = buffer;
+
+      if (isChunkFrame(buffer) && workerBridgeRef.current) {
+        const unpacked = await workerBridgeRef.current.unpackChunk(buffer);
+        fileIndex = unpacked.fileIndex;
+        rawOffset = unpacked.rawOffset;
+        rawBuffer = unpacked.data;
+      }
+
+      const meta = incomingRef.current[fileIndex] || Object.values(activeFilesMapRef.current)[0]?.meta;
+      if (!meta) return;
+      const context = activeFilesMapRef.current[meta.id];
+      if (!context) return;
+
+      const writePos = rawOffset ?? context.received;
+      context.received += rawBuffer.byteLength;
+      context.maxWrittenEnd = Math.max(context.maxWrittenEnd, writePos + rawBuffer.byteLength);
+
+      if (!context.meta.isStreamedZip && context.received > context.meta.size) {
+        throw new Error(`Received more data than expected for "${context.meta.name}".`);
+      }
+
+      totalReceivedRef.current += rawBuffer.byteLength;
       const storage = await context.storagePromise;
       if (storage) {
-        await storage.writer.write(buffer);
+        if (typeof storage.writer.seek === 'function') {
+          await storage.writer.seek(writePos);
+        }
+        await storage.writer.write(rawBuffer);
+
+        if (
+          storage.opfsTempName &&
+          !context.meta.isStreamedZip &&
+          context.received - context.lastCheckpointAt >= CHECKPOINT_INTERVAL_BYTES
+        ) {
+          context.lastCheckpointAt = context.received;
+          await saveTransferCheckpoint({
+            key: buildCheckpointKey(context.meta.name, context.meta.size),
+            fileId: context.meta.id,
+            fileName: context.meta.name,
+            totalBytes: context.meta.size,
+            flushedByteOffset: context.received,
+            opfsTempName: storage.opfsTempName,
+            updatedAt: Date.now()
+          });
+        }
       } else {
-        context.chunks.push(buffer);
+        context.chunks.push(rawBuffer);
       }
-      if (receivedAt >= context.nextAck || receivedAt === context.meta.size) {
-        context.nextAck = receivedAt + ACK_STEP;
-        if (!sendControl(controlChannel, { kind: 'chunk-ack', fileId: context.meta.id, receivedBytes: receivedAt })) {
+
+      if (context.received >= context.nextAck || context.received === context.meta.size) {
+        context.nextAck = context.received + ACK_STEP;
+        if (!sendControl(controlChannel, { kind: 'chunk-ack', fileId: context.meta.id, receivedBytes: context.received })) {
           throw new Error('The connection closed before received data could be acknowledged.');
         }
+      }
+
+      await maybeFinalizeFile(controlChannel, context);
+
+      const now = performance.now();
+      if (now - lastUiRef.current > 100 || totalReceivedRef.current === totalBytesRef.current) {
+        const elapsedSeconds = Math.max((now - startedAtRef.current) / 1000, 0.001);
+        const currentSpeed = totalReceivedRef.current / elapsedSeconds;
+        const remainingBytes = Math.max(0, totalBytesRef.current - totalReceivedRef.current);
+        setTotalReceived(totalReceivedRef.current);
+        setSpeed(currentSpeed);
+        setEta(currentSpeed > 0 ? remainingBytes / currentSpeed : 0);
+        lastUiRef.current = now;
       }
     }).catch((cause) => {
       failIncomingTransfer(controlChannel, dataChannel, cause instanceof Error ? cause : new Error('Could not save received data.'));
     });
-
-    const now = performance.now();
-    if (now - lastUiRef.current > 100 || totalReceivedRef.current === totalBytesRef.current) {
-      const elapsedSeconds = Math.max((now - startedAtRef.current) / 1000, 0.001);
-      const currentSpeed = totalReceivedRef.current / elapsedSeconds;
-      const remainingBytes = Math.max(0, totalBytesRef.current - totalReceivedRef.current);
-      setTotalReceived(totalReceivedRef.current);
-      setSpeed(currentSpeed);
-      setEta(currentSpeed > 0 ? remainingBytes / currentSpeed : 0);
-      lastUiRef.current = now;
-    }
   }
 
   function failIncomingTransfer(controlChannel: RTCDataChannel, dataChannel: RTCDataChannel, cause: Error) {
     if (cancelledRef.current || stateRef.current === 'failed') return;
     sendControl(controlChannel, { kind: 'error', message: cause.message });
     sendControl(controlChannel, { kind: 'cancel' });
-    cleanupConnection(true);
+    cleanupConnection(false);
     setState('failed');
     setError(cause.message);
     setErrorReasons([
       'Check that the receiving device has enough free storage',
-      'Keep both devices awake and connected to a stable network, then retry'
+      'Keep both devices awake and connected, then re-enter the code to resume from your OPFS checkpoint'
     ]);
   }
 
@@ -797,19 +1222,34 @@ export default function ReceiveFlow() {
     setPeerStatus('Transfer cancelled by receiver');
   }
 
+  async function acceptPairInvite(invite: IncomingPairInvite) {
+    await ackPairedInvite(invite.pairHash).catch(() => undefined);
+    setPairedInvites((curr) => curr.filter((i) => i.pairHash !== invite.pairHash));
+    void connectWithCode(invite.sessionSecret);
+  }
+
+  async function trustRemoteDevice() {
+    if (!remotePeerDevice) return;
+    await savePairedDevice(remotePeerDevice);
+    setPairSaved(true);
+    setToast({ id: Date.now().toString(), type: 'success', text: `Paired with ${remotePeerDevice.deviceName}` });
+  }
+
   function resetToStart() {
     cleanupConnection(true);
-    setIncoming([]);
-    setState('idle');
     setCode('');
+    sessionIdRef.current = '';
+    sessionSecretRef.current = '';
+    setState('idle');
+    setIncoming([]);
+    setReceivedTexts({});
+    setReceivedDownloads([]);
     setTotalReceived(0);
     setSpeed(0);
     setEta(0);
     setError('');
     setErrorReasons([]);
-    setReceivedTexts({});
-    setReceivedDownloads([]);
-    setCopiedFile(null);
+    setPeerStatus('Not connected');
   }
 
   return (
@@ -818,186 +1258,200 @@ export default function ReceiveFlow() {
 
       <WorkflowSidebar active="receive" />
       <div className="workflowContent">
-      <div className="flowHeader">
-        <Link href="/" className="backLink">
-          ← Back
-        </Link>
-        <h1>Receive Files</h1>
-        <p className="subtitle">Enter the 6-digit code provided by the sender to join the transfer.</p>
-        <Link href="/send" className="button buttonGhost transferModeSwitch">
-          Send instead
-        </Link>
-      </div>
-
-      <ConnectionStatus state={state} peerStatus={peerStatus} />
-
-      {error && (
-        <ErrorMessage
-          title="Connection Alert"
-          message={error}
-          reasons={errorReasons}
-          onRetry={() => {
-            if (code && code.length === 6) {
-              connectWithCode(code);
-            } else {
-              resetToStart();
-            }
-          }}
-          onDismiss={resetToStart}
-        />
-      )}
-
-      {state === 'idle' && (
-        <div className="receiverStepBox">
-          <ReceiverJoin onJoin={(digits) => connectWithCode(digits)} loading={false} />
+        <div className="flowHeader">
+          <Link href="/" className="backLink">
+            <IconArrowLeft />
+            <span>Back</span>
+          </Link>
+          <h1>Receive Files &amp; Text</h1>
+          <p className="subtitle">Enter the 6-digit code or open a zero-knowledge receiver link to stream encrypted files directly.</p>
+          <Link href="/send" className="button buttonGhost buttonSmall transferModeSwitch">
+            Send instead
+          </Link>
         </div>
-      )}
 
-      {(state === 'joining' || state === 'connecting') && (
-        <div className="receiverStepBox connectingCard">
-          <div className="spinner" aria-hidden="true" />
-          <h3>Connecting to Sender...</h3>
-          <p>Verifying transfer code and establishing secure peer connection.</p>
-          <div className="actionRow">
-            <button type="button" className="button buttonGhost" onClick={cancelTransfer}>
-              Cancel
-            </button>
-          </div>
-        </div>
-      )}
+        <ConnectionStatus state={state} peerStatus={peerStatus} />
 
-      {state === 'waiting-for-sender-approval' && (
-        <div className="receiverStepBox approvalCard">
-          <div className="spinner" aria-hidden="true" />
-          <h3>Waiting for Sender Approval</h3>
-          <p>Connected to sender device. The sender is reviewing your transfer request.</p>
-          <div className="actionRow">
-            {supportsDirectory && (
-              <button type="button" className="button buttonSmall buttonSecondary" onClick={pickCustomDirectory}>
-                📂 Choose Save Folder (Optional)
-              </button>
-            )}
-            <button type="button" className="button buttonGhost" onClick={cancelTransfer}>
-              Cancel Waiting
-            </button>
-          </div>
-        </div>
-      )}
-
-      {state === 'preparing-storage' && (
-        <div className="receiverStepBox connectingCard">
-          <div className="spinner" aria-hidden="true" />
-          <h3>Sender Approved Transfer</h3>
-          <p>Initializing download storage stream...</p>
-        </div>
-      )}
-
-      {state === 'transferring' && (
-        <div className="receiverStepBox">
-          <TransferProgress
-            direction="receiving"
-            progressPercentage={totalProgress}
-            currentBytes={totalReceived}
-            totalBytes={totalBytes}
-            speed={speed}
-            eta={eta}
-            currentFileName={activeFileName}
+        {error && (
+          <ErrorMessage
+            title="Connection Alert"
+            message={error}
+            reasons={errorReasons}
+            onRetry={code ? () => void connectWithCode(sessionSecretRef.current || code) : resetToStart}
+            onDismiss={() => {
+              setError('');
+              setErrorReasons([]);
+            }}
           />
-          <FileMetadata files={incoming} totalBytes={totalBytes} />
-          <FilePreview files={incoming} readOnly />
-          <div className="actionRow">
-            <button type="button" className="button buttonGhost" onClick={cancelTransfer}>
-              Cancel Download
-            </button>
-          </div>
-        </div>
-      )}
+        )}
 
-      {state === 'completed' && (
-        <div className="receiverStepBox successCard">
-          <div className="successIcon">🎉</div>
-          <h3>Transfer Complete!</h3>
-          <p>All files and text content have been successfully received.</p>
-          
-          {Object.keys(receivedTexts).length > 0 && (
-            <div className="receivedTextSection">
-              <h4 className="textSectionTitle">📝 Received Text Snippet</h4>
-              {Object.entries(receivedTexts).map(([filename, textContent]) => (
-                <div key={filename} className="receivedTextCard">
-                  <div className="receivedTextHeader">
-                    <span className="textFileNameLabel">{filename}</span>
+        {state === 'idle' && (
+          <div className="receiverStepBox">
+            {pairedInvites.length > 0 && (
+              <div className="pairedInboxCard">
+                <div className="pairedQuickHeader">
+                  <IconDevices />
+                  <strong>Incoming Paired Device Transfers</strong>
+                </div>
+                {pairedInvites.map((invite) => (
+                  <div key={invite.pairHash} className="pairedInviteRow">
+                    <div>
+                      <strong>From {invite.fromDeviceName}</strong>
+                      <span className="mutedText">{invite.files.length} file(s) ready</span>
+                    </div>
                     <button
                       type="button"
-                      className="button buttonSmall buttonPrimary copyTextBtn"
-                      onClick={() => handleCopyText(textContent, filename)}
+                      className="button buttonPrimary buttonSmall"
+                      onClick={() => void acceptPairInvite(invite)}
                     >
-                      {copiedFile === filename ? '✓ Copied to Clipboard!' : '📋 Copy Text'}
+                      Accept &amp; Connect
                     </button>
                   </div>
-                  <textarea
-                    className="receivedTextArea"
-                    readOnly
-                    value={textContent}
-                    rows={Math.min(10, Math.max(3, textContent.split('\n').length))}
-                  />
-                </div>
-              ))}
-            </div>
-          )}
+                ))}
+              </div>
+            )}
 
-          <FileMetadata files={incoming} totalBytes={totalBytes} />
-          {receivedDownloads.length > 0 && (
-            <section className="receivedTextSection" aria-label="Received file downloads">
-              <h4 className="textSectionTitle">Files received</h4>
-              <p>Your browser was asked to download each file. If a download was blocked, use its button below.</p>
-              {receivedDownloads.length > 1 && (
-                <button type="button" className="button buttonSecondary" disabled={isZipping} onClick={() => void downloadReceivedZip()}>
-                  {isZipping ? 'Creating ZIP…' : 'Download all as ZIP'}
+            <ReceiverJoin onJoin={(val) => void connectWithCode(val)} />
+
+            {supportsDirectory && (
+              <div className="directoryOptionBox">
+                <button type="button" className="button buttonGhost buttonSmall" onClick={() => void pickCustomDirectory()}>
+                  <IconFolder />
+                  <span>Choose Direct Save Folder (Optional)</span>
                 </button>
-              )}
-              {receivedDownloads.map((file) => (
-                <div key={file.id} className="actionRow">
-                  <span>{file.name}</span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {(state === 'joining' || state === 'waiting-for-sender-approval' || state === 'connecting' || state === 'preparing-storage') && (
+          <div className="receiverStepBox connectingCard">
+            <div className="spinner" aria-hidden="true" />
+            <h3>{peerStatus}</h3>
+            <p className="mono">Session {code}</p>
+            {incoming.length > 0 && <FileMetadata files={incoming} totalBytes={totalBytes} />}
+            <div className="actionRow" style={{ justifyContent: 'center' }}>
+              <button type="button" className="button buttonGhost" onClick={cancelTransfer}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {state === 'transferring' && (
+          <div className="receiverStepBox">
+            <TransferProgress
+              direction="receiving"
+              progressPercentage={totalProgress}
+              currentBytes={totalReceived}
+              totalBytes={totalBytes}
+              speed={speed}
+              eta={eta}
+              currentFileName={activeFileName}
+              iceRoute={iceRoute}
+              rttMs={rttMs}
+              activeStreams={activeStreams}
+            />
+            <FileMetadata files={incoming} totalBytes={totalBytes} />
+            <div className="actionRow">
+              <button type="button" className="button buttonGhost" onClick={cancelTransfer}>
+                Cancel Transfer
+              </button>
+            </div>
+          </div>
+        )}
+
+        {state === 'completed' && (
+          <div className="receiverStepBox successCard">
+            <div className="successIcon" aria-hidden="true">
+              <IconCheck width={28} height={28} />
+            </div>
+            <h3>Files Received &amp; Verified</h3>
+            <p>All chunks passed SHA-256 integrity checks and AES-256-GCM decryption.</p>
+
+            {remotePeerDevice && !pairSaved && (
+              <div className="pairPromptRow">
+                <span>Pair with <strong>{remotePeerDevice.deviceName}</strong> to skip join codes next time?</span>
+                <button type="button" className="button buttonSecondary buttonSmall" onClick={() => void trustRemoteDevice()}>
+                  <IconDevices />
+                  <span>Trust Device</span>
+                </button>
+              </div>
+            )}
+
+            {Object.keys(receivedTexts).length > 0 && (
+              <div className="receivedTextSection">
+                <h4 className="textSectionTitle">Received Text Snippets</h4>
+                {Object.entries(receivedTexts).map(([filename, text]) => (
+                  <div key={filename} className="receivedTextCard">
+                    <div className="receivedTextHeader">
+                      <strong className="mono">{filename}</strong>
+                      <button
+                        type="button"
+                        className="button buttonSecondary buttonSmall"
+                        onClick={() => void handleCopyText(text, filename)}
+                      >
+                        {copiedFile === filename ? <IconCheck /> : <IconCopy />}
+                        <span>{copiedFile === filename ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
+                    <pre className="receivedTextPre mono">{text}</pre>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {receivedDownloads.length > 0 && (
+              <div className="receivedDownloadsBox">
+                {receivedDownloads.length > 1 && (
                   <button
                     type="button"
-                    className="button buttonSmall buttonPrimary"
-                    onClick={() => triggerFileDownload(file.blob, file.name)}
+                    className="button buttonSecondary buttonSmall"
+                    disabled={isZipping}
+                    onClick={() => void downloadReceivedZip()}
                   >
-                    Download again
+                    <IconDownload />
+                    <span>{isZipping ? 'Creating ZIP...' : 'Download All as ZIP'}</span>
                   </button>
+                )}
+                <div className="downloadList">
+                  {receivedDownloads.map((file) => (
+                    <div key={file.id} className="downloadItemRow">
+                      <span>{file.name}</span>
+                      <button
+                        type="button"
+                        className="button buttonGhost buttonSmall"
+                        onClick={() => triggerFileDownload(file.blob, file.name)}
+                      >
+                        <IconDownload />
+                        <span>Download</span>
+                      </button>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </section>
-          )}
-          <button type="button" className="button buttonPrimary" onClick={resetToStart}>
-            Receive Another Transfer
-          </button>
-        </div>
-      )}
+              </div>
+            )}
 
-      {(state === 'cancelled' || state === 'declined' || state === 'expired') && !error && (
-        <div className="receiverStepBox failureCard">
-          <h3>
-            {state === 'cancelled'
-              ? 'Transfer Cancelled'
-              : state === 'declined'
-              ? 'Transfer Declined'
-              : 'Transfer Code Expired'}
-          </h3>
-          <p>
-            {state === 'cancelled'
-              ? 'The transfer was cancelled.'
-              : state === 'declined'
-              ? 'The sender declined the transfer request.'
-              : 'The transfer code expired.'}
-          </p>
-          <div className="actionRow">
+            <div className="actionRow" style={{ justifyContent: 'center' }}>
+              <button type="button" className="button buttonPrimary" onClick={resetToStart}>
+                Receive Another Transfer
+              </button>
+              <Link href="/history" className="button buttonGhost">
+                View History
+              </Link>
+            </div>
+          </div>
+        )}
+
+        {(state === 'declined' || state === 'cancelled') && (
+          <div className="senderStepBox declined">
+            <h3>{state === 'declined' ? 'Transfer Declined' : 'Transfer Cancelled'}</h3>
+            <p>{peerStatus}</p>
             <button type="button" className="button buttonPrimary" onClick={resetToStart}>
-              Enter New Code
+              Back to Receive
             </button>
           </div>
-        </div>
-      )}
+        )}
       </div>
     </main>
   );

@@ -2,6 +2,7 @@
 
 import { fileCategory, formatBytes } from '@/lib/client/files';
 import type { FileMeta } from '@/lib/types';
+import { IconArchive, IconClose, IconFile, IconFileText } from './Icons';
 
 interface FilePreviewProps {
   files: { meta: FileMeta }[] | FileMeta[];
@@ -18,24 +19,21 @@ export default function FilePreview({ files, onRemove, readOnly = false }: FileP
     <ul className="fileList" aria-label="Selected file list">
       {items.map((file) => {
         const category = fileCategory(file.name);
-        const iconSymbol =
-          category.includes('Image') ? '🖼️' :
-          category.includes('PowerPoint') || category.includes('Presentation') ? '📊' :
-          category === 'JSON' || category === 'XML' || category === 'YAML' ? '📋' :
-          category === 'PDF' ? '📄' :
-          category === 'CSV' || category.includes('Excel') || category.includes('Spreadsheet') ? '📈' :
-          category.includes('Archive') ? '📦' :
-          category === 'Video' ? '🎬' :
-          category === 'Audio' ? '🎵' :
-          category.includes('Code') || category.includes('Script') || category.includes('React') || category === 'TypeScript' || category === 'JavaScript' ? '💻' : '📁';
+        const iconNode = category.includes('Archive') ? (
+          <IconArchive />
+        ) : category === 'Text' || category === 'Markdown' || category === 'JSON' || category === 'CSV' || category === 'PDF' ? (
+          <IconFileText />
+        ) : (
+          <IconFile />
+        );
 
         return (
           <li key={file.id} className="fileRow">
-            <div className="fileRowIcon" title={category}>{iconSymbol}</div>
+            <div className="fileRowIcon" title={category}>{iconNode}</div>
             <div className="fileRowMain">
-              <span className="fileName">{file.name}</span>
+              <span className="fileName">{file.relativePath || file.name}</span>
               <div className="fileRowMeta">
-                <span className="fileSize">{formatBytes(file.size)}</span>
+                <span className="fileSize mono">{formatBytes(file.size)}</span>
                 <span className="fileType">{file.type || category}</span>
               </div>
             </div>
@@ -47,7 +45,7 @@ export default function FilePreview({ files, onRemove, readOnly = false }: FileP
                 title="Remove file"
                 aria-label={`Remove ${file.name}`}
               >
-                ✕
+                <IconClose />
               </button>
             )}
           </li>
