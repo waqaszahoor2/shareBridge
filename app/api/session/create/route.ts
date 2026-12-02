@@ -187,10 +187,17 @@ export async function POST(request: Request) {
           }
           seenIds.add(fileId);
 
+          const rawFileSize =
+            typeof f.rawFileSize === 'number' && Number.isSafeInteger(f.rawFileSize) && f.rawFileSize > 0
+              ? f.rawFileSize
+              : f.size;
+
           files.push({
             id: fileId,
             name: String(f.name).trim().slice(0, 255),
             size: f.size,
+            rawFileSize,
+            isCompressed: f.isCompressed === true,
             type: String(f.type || 'application/octet-stream').slice(0, 120),
             extension: String(f.extension || '').slice(0, 12),
             ...(typeof f.relativePath === 'string' && f.relativePath.trim()

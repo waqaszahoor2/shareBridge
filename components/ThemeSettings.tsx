@@ -87,7 +87,6 @@ export default function ThemeSettings() {
   return (
     <main className="shell utilityPage">
       <header className="utilityHeader">
-        <span className="sectionLabel">Configuration</span>
         <h1>Settings</h1>
         <p>Configure WebRTC relay policy, paired device identity, and interface appearance.</p>
       </header>

@@ -26,9 +26,11 @@ import {
 import {
   createPeerConnection,
   getIceRoute,
+  IceCandidateQueue,
   isRelayDisabledErrorReasons,
   prefetchIceServers
 } from '@/lib/webrtc/peerConnection';
+import { sha256Hex } from '@/lib/crypto/sessionCrypto';
 import { sendControl } from '@/lib/webrtc/dataChannel';
 import { triggerFileDownload, validateIncomingManifest } from '@/lib/webrtc/receiver';
 import { checkBrowserCapabilities } from '@/lib/client/capability';
@@ -94,14 +96,18 @@ type PreparedStorage = {
 
 type ActiveFile = {
   meta: FileMeta;
+  rawFileSize: number;
+  isCompressed: boolean;
   storagePromise: Promise<PreparedStorage | null>;
   chunks: ArrayBuffer[];
+  receivedDecompressedBytes: number;
   received: number;
   maxWrittenEnd: number;
   nextAck: number;
   lastCheckpointAt: number;
   endReceived: boolean;
   expectedFinalSize: number;
+  expectedSha256?: string;
   finalized: boolean;
 };
 
@@ -175,7 +181,9 @@ export default function ReceiveFlow() {
   const localIdentityRef = useRef<LocalDeviceIdentity | null>(null);
   const stopPollRef = useRef<null | (() => void)>(null);
   const stopStatusPollRef = useRef<null | (() => void)>(null);
-  const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const iceQueueRef = useRef<IceCandidateQueue>(new IceCandidateQueue());
+  const parallelIceQueuesRef = useRef<Record<number, IceCandidateQueue>>({});
+  const iceRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const directoryRef = useRef<DirectoryHandleLike | null>(null);
   const activeFilesMapRef = useRef<Record<string, ActiveFile>>({});
   const writeChainRef = useRef<Promise<void>>(Promise.resolve());
@@ -421,7 +429,10 @@ export default function ReceiveFlow() {
 
     stopPollRef.current?.();
     stopPollRef.current = null;
-    pendingIceRef.current = [];
+    if (iceRestartTimerRef.current) clearTimeout(iceRestartTimerRef.current);
+    iceRestartTimerRef.current = null;
+    iceQueueRef.current.clear();
+    parallelIceQueuesRef.current = {};
 
     for (const entry of Object.values(parallelPcsRef.current)) {
       try { entry.channel.close(); } catch {}
@@ -442,11 +453,11 @@ export default function ReceiveFlow() {
   async function handleSignal(message: SignalMessage, session: { code: string; token: string }) {
     if (message.type === 'offer') {
       const pc = pcRef.current;
-      if (!pc || pc.remoteDescription) return;
-      await pc.setRemoteDescription(message.payload as RTCSessionDescriptionInit);
-      for (const candidate of pendingIceRef.current.splice(0)) {
-        await pc.addIceCandidate(candidate).catch(() => undefined);
-      }
+      if (!pc || pc.signalingState === 'closed') return;
+      const incomingOffer = message.payload as RTCSessionDescriptionInit;
+      if (pc.remoteDescription && pc.remoteDescription.sdp === incomingOffer.sdp) return;
+      await pc.setRemoteDescription(incomingOffer);
+      await iceQueueRef.current.flush(pc);
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       await new Promise((resolve) => setTimeout(resolve, 150));
@@ -466,8 +477,7 @@ export default function ReceiveFlow() {
       const pc = pcRef.current;
       if (!pc) return;
       const candidate = message.payload as RTCIceCandidateInit;
-      if (pc.remoteDescription) await pc.addIceCandidate(candidate).catch(() => undefined);
-      else pendingIceRef.current.push(candidate);
+      await iceQueueRef.current.addOrQueue(pc, candidate);
       return;
     }
 
@@ -585,6 +595,23 @@ export default function ReceiveFlow() {
           setError(cause instanceof Error ? cause.message : 'Could not send an ICE candidate.');
           setErrorReasons(['WebRTC network negotiation could not reach the signaling service.']);
         });
+      };
+
+      pc.oniceconnectionstatechange = () => {
+        if (iceRestartTimerRef.current) {
+          clearTimeout(iceRestartTimerRef.current);
+          iceRestartTimerRef.current = null;
+        }
+        if (pc.iceConnectionState === 'disconnected') {
+          setPeerStatus('Network disrupted — preparing ICE restart...');
+          iceRestartTimerRef.current = setTimeout(() => {
+            if (pcRef.current === pc && (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed')) {
+              pc.restartIce();
+            }
+          }, 2_000);
+        } else if (pc.iceConnectionState === 'failed') {
+          pc.restartIce();
+        }
       };
 
       pc.onconnectionstatechange = () => {
@@ -819,6 +846,9 @@ export default function ReceiveFlow() {
         file?: FileMeta;
         fileId?: string;
         chunkSize?: number;
+        rawFileSize?: number;
+        isCompressed?: boolean;
+        sha256?: string;
         startOffset?: number;
         finalBytes?: number;
         publicKey?: JsonWebKey;
@@ -944,18 +974,23 @@ export default function ReceiveFlow() {
         const meta = incomingRef.current.find((file) => file.id === message.file?.id);
         if (!meta) throw new Error('Sender started a file that was not in the approved transfer list.');
         setActiveFileName(meta.name);
+        const rawFileSize = message.rawFileSize ?? meta.rawFileSize ?? meta.size;
+        const isCompressed = typeof message.isCompressed === 'boolean' ? message.isCompressed : meta.isCompressed;
         const startOffset = Math.max(0, message.startOffset ?? resumeOffsetsRef.current[meta.id] ?? 0);
         const storagePromise = prepareStorage(meta, startOffset > 0);
         activeFilesMapRef.current[meta.id] = {
           meta,
+          rawFileSize,
+          isCompressed,
           storagePromise,
           chunks: [],
+          receivedDecompressedBytes: startOffset,
           received: startOffset,
           maxWrittenEnd: startOffset,
           nextAck: startOffset + ACK_STEP,
           lastCheckpointAt: startOffset,
           endReceived: false,
-          expectedFinalSize: meta.size,
+          expectedFinalSize: rawFileSize,
           finalized: false
         };
         return;
@@ -966,10 +1001,13 @@ export default function ReceiveFlow() {
         if (!context) return;
         const expectedSize = context.meta.isStreamedZip && typeof message.finalBytes === 'number'
           ? message.finalBytes
-          : context.meta.size;
+          : context.rawFileSize;
 
         context.endReceived = true;
         context.expectedFinalSize = expectedSize;
+        if (typeof (message as { sha256?: string }).sha256 === 'string') {
+          context.expectedSha256 = (message as { sha256?: string }).sha256;
+        }
 
         writeChainRef.current = writeChainRef.current.then(async () => {
           await maybeFinalizeFile(controlChannel, context);
@@ -1065,10 +1103,7 @@ export default function ReceiveFlow() {
 
   async function maybeFinalizeFile(controlChannel: RTCDataChannel, context: ActiveFile) {
     if (context.finalized || !context.endReceived) return;
-    if (context.received < context.expectedFinalSize) return;
-    if (context.received > context.expectedFinalSize) {
-      throw new Error(`Received file size mismatch (${context.received} vs ${context.expectedFinalSize}).`);
-    }
+    if (context.receivedDecompressedBytes < context.expectedFinalSize) return;
 
     context.finalized = true;
     delete activeFilesMapRef.current[context.meta.id];
@@ -1079,7 +1114,20 @@ export default function ReceiveFlow() {
       ? await storage.getFile()
       : new Blob(context.chunks, { type: context.meta.type });
 
-    await deleteTransferCheckpoint(buildCheckpointKey(context.meta.name, context.meta.size));
+    if (context.receivedDecompressedBytes !== context.expectedFinalSize || blob.size !== context.expectedFinalSize) {
+      throw new Error(
+        `Received file size mismatch (${context.receivedDecompressedBytes} / ${blob.size} vs ${context.expectedFinalSize}).`
+      );
+    }
+
+    if (context.expectedSha256 && blob.size <= 64 * 1024 * 1024) {
+      const actualHash = await sha256Hex(new Uint8Array(await blob.arrayBuffer()));
+      if (actualHash !== context.expectedSha256) {
+        throw new Error('Whole-file SHA-256 verification failed after stream close.');
+      }
+    }
+
+    await deleteTransferCheckpoint(buildCheckpointKey(context.meta.name, context.rawFileSize));
 
     if (!context.meta.isStreamedZip && context.meta.size <= 500_000) {
       try {
@@ -1138,11 +1186,12 @@ export default function ReceiveFlow() {
       const context = activeFilesMapRef.current[meta.id];
       if (!context) return;
 
-      const writePos = rawOffset ?? context.received;
+      const writePos = rawOffset ?? context.receivedDecompressedBytes;
       context.received += rawBuffer.byteLength;
+      context.receivedDecompressedBytes += rawBuffer.byteLength;
       context.maxWrittenEnd = Math.max(context.maxWrittenEnd, writePos + rawBuffer.byteLength);
 
-      if (!context.meta.isStreamedZip && context.received > context.meta.size) {
+      if (!context.meta.isStreamedZip && context.receivedDecompressedBytes > context.rawFileSize) {
         throw new Error(`Received more data than expected for "${context.meta.name}".`);
       }
 
@@ -1157,15 +1206,16 @@ export default function ReceiveFlow() {
         if (
           storage.opfsTempName &&
           !context.meta.isStreamedZip &&
-          context.received - context.lastCheckpointAt >= CHECKPOINT_INTERVAL_BYTES
+          context.receivedDecompressedBytes - context.lastCheckpointAt >= CHECKPOINT_INTERVAL_BYTES
         ) {
-          context.lastCheckpointAt = context.received;
+          context.lastCheckpointAt = context.receivedDecompressedBytes;
           await saveTransferCheckpoint({
-            key: buildCheckpointKey(context.meta.name, context.meta.size),
+            key: buildCheckpointKey(context.meta.name, context.rawFileSize),
             fileId: context.meta.id,
             fileName: context.meta.name,
-            totalBytes: context.meta.size,
-            flushedByteOffset: context.received,
+            rawFileSize: context.rawFileSize,
+            totalBytes: context.rawFileSize,
+            flushedByteOffset: context.receivedDecompressedBytes,
             opfsTempName: storage.opfsTempName,
             updatedAt: Date.now()
           });

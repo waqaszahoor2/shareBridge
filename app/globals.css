@@ -1753,15 +1753,14 @@ a {
   background-color: var(--bg-surface);
   color: var(--text-primary);
   border: 1px solid var(--border-hairline);
-  border-left-width: 3px;
   border-radius: var(--radius-md);
   padding: 12px 16px;
   font-size: 13.5px;
 }
 
-.toast-success { border-left-color: var(--status-success); }
-.toast-error { border-left-color: var(--status-danger); }
-.toast-info { border-left-color: var(--accent-primary); }
+.toast-success { border-color: var(--status-success); }
+.toast-error { border-color: var(--status-danger); }
+.toast-info { border-color: var(--accent-primary); }
 
 .toastClose {
   background: transparent;

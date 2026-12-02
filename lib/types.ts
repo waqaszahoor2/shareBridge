@@ -14,6 +14,8 @@ export type FileMeta = {
   id: string;
   name: string;
   size: number;
+  rawFileSize: number;
+  isCompressed: boolean;
   type: string;
   extension: string;
   relativePath?: string;
@@ -46,9 +48,18 @@ export type ControlMessage =
   | { kind: 'manifest'; sessionId: string; files: FileMeta[] }
   | { kind: 'manifest-ready'; resumeOffsets?: Record<string, number> }
   | { kind: 'resume-from'; fileId: string; byteOffset: number; command: string }
-  | { kind: 'file-start'; file: FileMeta; chunkSize: number; startOffset?: number; streamCount?: number; isStreamedZip?: boolean }
+  | {
+      kind: 'file-start';
+      file: FileMeta;
+      chunkSize: number;
+      rawFileSize?: number;
+      isCompressed?: boolean;
+      startOffset?: number;
+      streamCount?: number;
+      isStreamedZip?: boolean;
+    }
   | { kind: 'chunk-ack'; fileId: string; receivedBytes: number }
-  | { kind: 'file-end'; fileId: string; finalBytes?: number }
+  | { kind: 'file-end'; fileId: string; finalBytes?: number; sha256?: string }
   | { kind: 'file-saved'; fileId: string }
   | { kind: 'all-complete' }
   | { kind: 'pair-request'; deviceId: string; deviceName: string; ecdhPublicKey: JsonWebKey; ecdsaPublicKey: JsonWebKey; fingerprint: string }

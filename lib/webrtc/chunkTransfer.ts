@@ -1,15 +1,15 @@
 export const ACK_WINDOW = 8 * 1024 * 1024;
 export const ACK_STEP = 1024 * 1024;
-export const BUFFER_LOW_THRESHOLD = 256 * 1024;
-export const BUFFER_HIGH_WATER_MARK = 1024 * 1024;
-export const MULTI_PC_THRESHOLD_BYTES = 20 * 1024 * 1024; // 20 MB
+export const BUFFER_LOW_THRESHOLD = 262_144; // 256 KB
+export const BUFFER_HIGH_WATER_MARK = 1024 * 1024; // 1 MB
+export const MULTI_PC_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MB
 
 const COMPRESSIBLE_EXTENSIONS = new Set([
   'json', 'csv', 'tsv', 'txt', 'sql', 'log', 'svg', 'js', 'ts', 'jsx', 'tsx', 'md', 'xml', 'yaml', 'yml', 'html', 'css'
 ]);
 
 const INCOMPRESSIBLE_EXTENSIONS = new Set([
-  'mp4', 'zip', 'jpg', 'jpeg', 'png', 'webp', 'gif', 'pdf', 'apk', 'gz', 'bz2', 'xz', '7z', 'rar', 'mp3', 'aac', 'ogg', 'mkv', 'mov', 'avi', 'webm', 'woff2'
+  'mp4', 'zip', 'jpg', 'jpeg', 'png', 'webp', 'gif', 'pdf', 'apk', 'exe', 'dmg', 'iso', 'gz', 'bz2', 'xz', '7z', 'rar', 'mp3', 'aac', 'ogg', 'mkv', 'mov', 'avi', 'webm', 'woff2'
 ]);
 
 export function isCompressibleFile(name: string): boolean {

@@ -17,6 +17,7 @@ import {
 import {
   createPeerConnection,
   getIceRoute,
+  IceCandidateQueue,
   isRelayDisabledErrorReasons,
   prefetchIceServers
 } from '@/lib/webrtc/peerConnection';
@@ -104,8 +105,10 @@ export default function SendFlow() {
   const sessionIdRef = useRef<string>('');
   const sessionSecretRef = useRef<string>('');
   const codeRef = useRef<string>('');
-  const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
-  const pendingParallelIceRef = useRef<Record<number, RTCIceCandidateInit[]>>({});
+  const iceQueueRef = useRef<IceCandidateQueue>(new IceCandidateQueue());
+  const parallelIceQueuesRef = useRef<Record<number, IceCandidateQueue>>({});
+  const iceRestartCountRef = useRef(0);
+  const iceRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ackedRef = useRef<Record<string, number>>({});
   const savedRef = useRef<Record<string, boolean>>({});
   const resumeOffsetsRef = useRef<Record<string, number>>({});
@@ -253,8 +256,11 @@ export default function SendFlow() {
     stopStatusPollRef.current = null;
     stopPollRef.current?.();
     stopPollRef.current = null;
-    pendingIceRef.current = [];
-    pendingParallelIceRef.current = {};
+    if (iceRestartTimerRef.current) clearTimeout(iceRestartTimerRef.current);
+    iceRestartTimerRef.current = null;
+    iceRestartCountRef.current = 0;
+    iceQueueRef.current.clear();
+    parallelIceQueuesRef.current = {};
 
     for (const stream of parallelStreamsRef.current) {
       try { stream.channel.close(); } catch {}
@@ -312,11 +318,9 @@ export default function SendFlow() {
     if (message.type === 'answer') {
       const pc = pcRef.current;
       if (!pc) return;
-      if (!pc.remoteDescription) {
+      if (pc.signalingState === 'have-local-offer' || !pc.remoteDescription) {
         await pc.setRemoteDescription(message.payload as RTCSessionDescriptionInit);
-        for (const candidate of pendingIceRef.current.splice(0)) {
-          await pc.addIceCandidate(candidate).catch(() => undefined);
-        }
+        await iceQueueRef.current.flush(pc);
       }
       return;
     }
@@ -325,8 +329,7 @@ export default function SendFlow() {
       const pc = pcRef.current;
       if (!pc) return;
       const candidate = message.payload as RTCIceCandidateInit;
-      if (pc.remoteDescription) await pc.addIceCandidate(candidate).catch(() => undefined);
-      else pendingIceRef.current.push(candidate);
+      await iceQueueRef.current.addOrQueue(pc, candidate);
       return;
     }
 
@@ -335,11 +338,8 @@ export default function SendFlow() {
       const handle = parallelStreamsRef.current[payload.index];
       if (!handle || handle.pc.remoteDescription) return;
       await handle.pc.setRemoteDescription(payload.answer);
-      const queued = pendingParallelIceRef.current[payload.index] || [];
-      pendingParallelIceRef.current[payload.index] = [];
-      for (const candidate of queued) {
-        await handle.pc.addIceCandidate(candidate).catch(() => undefined);
-      }
+      const queue = parallelIceQueuesRef.current[payload.index];
+      if (queue) await queue.flush(handle.pc);
       return;
     }
 
@@ -347,12 +347,8 @@ export default function SendFlow() {
       const payload = message.payload as { index: number; candidate: RTCIceCandidateInit };
       const handle = parallelStreamsRef.current[payload.index];
       if (!handle) return;
-      if (handle.pc.remoteDescription) {
-        await handle.pc.addIceCandidate(payload.candidate).catch(() => undefined);
-      } else {
-        pendingParallelIceRef.current[payload.index] ??= [];
-        pendingParallelIceRef.current[payload.index].push(payload.candidate);
-      }
+      const queue = (parallelIceQueuesRef.current[payload.index] ??= new IceCandidateQueue());
+      await queue.addOrQueue(handle.pc, payload.candidate);
     }
   }
 
@@ -363,6 +359,8 @@ export default function SendFlow() {
           id: 'streamed-zip-bundle',
           name: 'sharebridge-bundle.zip',
           size: Math.max(1, totalBytes),
+          rawFileSize: Math.max(1, totalBytes),
+          isCompressed: false,
           type: 'application/zip',
           extension: 'zip',
           isStreamedZip: true
@@ -557,6 +555,52 @@ export default function SendFlow() {
         });
       };
 
+      const triggerIceRestart = async () => {
+        if (
+          cancelledRef.current ||
+          pcRef.current !== pc ||
+          pc.signalingState !== 'stable' ||
+          iceRestartCountRef.current >= 2
+        ) {
+          return;
+        }
+        iceRestartCountRef.current += 1;
+        setPeerStatus('Network changed — restarting ICE path...');
+        try {
+          pc.restartIce();
+          const restartOffer = await pc.createOffer({ iceRestart: true });
+          await pc.setLocalDescription(restartOffer);
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          if (pc.localDescription) {
+            await sendSignal({
+              code: sessionKey,
+              role: 'sender',
+              token: sessionTokenRef.current,
+              type: 'offer',
+              payload: pc.localDescription
+            });
+          }
+        } catch (err) {
+          console.warn('[WebRTC] ICE restart failed:', err);
+        }
+      };
+
+      pc.oniceconnectionstatechange = () => {
+        if (iceRestartTimerRef.current) {
+          clearTimeout(iceRestartTimerRef.current);
+          iceRestartTimerRef.current = null;
+        }
+        if (pc.iceConnectionState === 'disconnected') {
+          iceRestartTimerRef.current = setTimeout(() => {
+            if (pcRef.current === pc && (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed')) {
+              void triggerIceRestart();
+            }
+          }, 2_000);
+        } else if (pc.iceConnectionState === 'failed') {
+          void triggerIceRestart();
+        }
+      };
+
       pc.onconnectionstatechange = () => {
         const status = pc.connectionState;
         if (status === 'connected') {
@@ -676,9 +720,9 @@ export default function SendFlow() {
         30_000
       );
 
-      // Spawn parallel PeerConnections for files > 20 MB (independent SCTP congestion windows)
+      // Spawn up to 3 parallel PeerConnections (4 total SCTP windows) for files > 10 MB
       if (!streamAsZip && totalBytes > MULTI_PC_THRESHOLD_BYTES) {
-        void spawnParallelConnections(sessionKey, 2);
+        void spawnParallelConnections(sessionKey, 3);
       }
     } catch (cause) {
       setIsApproving(false);

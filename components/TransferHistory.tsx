@@ -42,7 +42,6 @@ export default function TransferHistory() {
   return (
     <main className="shell utilityPage">
       <header className="utilityHeader">
-        <span className="sectionLabel">Local Records</span>
         <h1>Transfer History</h1>
         <p>Completed transfers saved locally in this browser. History is never synced across devices.</p>
       </header>

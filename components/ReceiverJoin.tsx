@@ -2,7 +2,7 @@
 
 import { FormEvent, useState } from 'react';
 import { parseJoinInput } from '@/lib/crypto/sessionCrypto';
-import { IconAlert, IconArrowRight, IconQrCode } from './Icons';
+import { IconAlert, IconQrCode } from './Icons';
 import CodeInput from './CodeInput';
 
 interface ReceiverJoinProps {
@@ -110,10 +110,7 @@ export default function ReceiverJoin({ onJoin, disabled = false, loading = false
             <span className="spinner" aria-hidden="true" /> Connecting to Sender...
           </>
         ) : (
-          <>
-            <span>Join Transfer</span>
-            <IconArrowRight />
-          </>
+          'Join Transfer'
         )}
       </button>
     </form>

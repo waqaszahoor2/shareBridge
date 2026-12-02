@@ -217,7 +217,7 @@ export function startSignalPolling(
 ) {
   let active = true;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let delay = 600;
+  let delay = 300;
   let lastSeq = 0;
   let consecutiveErrors = 0;
   const seen = new Set<string>();
@@ -226,7 +226,7 @@ export function startSignalPolling(
     if (!active) return;
     try {
       const res = await pollSignals({ ...args, since: lastSeq });
-      delay = 600;
+      delay = 300;
       consecutiveErrors = 0;
       const messages = [...(res.messages || [])].sort((a, b) => a.seq - b.seq);
       for (const message of messages) {

@@ -6,7 +6,7 @@ import { useRouter } from 'next/navigation';
 import { setPendingTransferFiles } from '@/lib/client/pendingFiles';
 import { parseJoinInput } from '@/lib/crypto/sessionCrypto';
 import { formatTransferCode, normalizeTransferCode } from '@/lib/utils/transferCode';
-import { IconArrowRight, IconFileText, IconQrCode, IconUpload, IconWifi } from './Icons';
+import { IconFileText, IconQrCode, IconUpload, IconWifi } from './Icons';
 
 export default function LandingTransferCard() {
   const router = useRouter();
@@ -129,8 +129,7 @@ export default function LandingTransferCard() {
               aria-label="6-digit transfer code"
             />
             <button type="submit" className="button buttonPrimary buttonSmall">
-              <span>Join</span>
-              <IconArrowRight />
+              Join
             </button>
           </form>
           {joinError && <p className="inlineError">{joinError}</p>}
@@ -163,8 +162,7 @@ export default function LandingTransferCard() {
             />
             {joinError && <p className="inlineError">{joinError}</p>}
             <button type="submit" className="button buttonPrimary buttonFull">
-              <span>Connect &amp; Receive</span>
-              <IconArrowRight />
+              Connect &amp; Receive
             </button>
           </form>
 

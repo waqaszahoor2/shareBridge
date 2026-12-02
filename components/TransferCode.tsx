@@ -46,7 +46,7 @@ export default function TransferCode({ code, sessionSecret, secondsLeft, onCopyS
     <div className="transferCodeBox">
       <div className="transferCodeGrid">
         <div className="transferCodeMain">
-          <span className="codeLabel">ZERO-KNOWLEDGE JOIN CODE</span>
+          <span className="codeLabel">Join Code</span>
           <div className="codeDisplay">
             <span className="codeDigits mono">{formattedCode || code.slice(0, 8)}</span>
             <button

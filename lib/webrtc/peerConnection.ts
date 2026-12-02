@@ -145,3 +145,39 @@ export function isRelayDisabledErrorReasons(): string[] {
     'Enable "Allow Relay Fallback" in Settings to route encrypted packets via TURN relay'
   ];
 }
+
+/**
+ * Buffers remote ICE candidates received before setRemoteDescription() completes,
+ * then flushes them in arrival order to prevent InvalidStateError race drops.
+ */
+export class IceCandidateQueue {
+  private pending: RTCIceCandidateInit[] = [];
+
+  async addOrQueue(
+    pc: { remoteDescription: unknown; addIceCandidate(candidate: RTCIceCandidateInit): Promise<void> },
+    candidate: RTCIceCandidateInit
+  ): Promise<'added' | 'queued'> {
+    if (pc.remoteDescription) {
+      await pc.addIceCandidate(candidate).catch(() => undefined);
+      return 'added';
+    }
+    this.pending.push(candidate);
+    return 'queued';
+  }
+
+  async flush(pc: { addIceCandidate(candidate: RTCIceCandidateInit): Promise<void> }): Promise<number> {
+    const items = this.pending.splice(0);
+    for (const candidate of items) {
+      await pc.addIceCandidate(candidate).catch(() => undefined);
+    }
+    return items.length;
+  }
+
+  get size(): number {
+    return this.pending.length;
+  }
+
+  clear() {
+    this.pending = [];
+  }
+}

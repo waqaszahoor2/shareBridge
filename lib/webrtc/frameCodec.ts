@@ -97,9 +97,9 @@ export async function gzipBytes(input: Uint8Array): Promise<Uint8Array> {
   const cs = new CompressionStream('gzip');
   const readPromise = new Response(cs.readable).arrayBuffer();
   const writer = cs.writable.getWriter();
-  const ab = new ArrayBuffer(input.byteLength);
-  new Uint8Array(ab).set(input);
-  await writer.write(ab);
+  const copy = new Uint8Array(input.byteLength);
+  copy.set(input);
+  await writer.write(copy);
   await writer.close();
   return new Uint8Array(await readPromise);
 }
@@ -108,9 +108,9 @@ export async function gunzipBytes(input: Uint8Array): Promise<Uint8Array> {
   const ds = new DecompressionStream('gzip');
   const readPromise = new Response(ds.readable).arrayBuffer();
   const writer = ds.writable.getWriter();
-  const ab = new ArrayBuffer(input.byteLength);
-  new Uint8Array(ab).set(input);
-  await writer.write(ab);
+  const copy = new Uint8Array(input.byteLength);
+  copy.set(input);
+  await writer.write(copy);
   await writer.close();
   return new Uint8Array(await readPromise);
 }

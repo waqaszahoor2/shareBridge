@@ -756,3 +756,128 @@ test('server security module enforces constant-time SHA-256 verification and key
   assert.equal(sec.normalizeSessionKey('438-639'), '438639');
   assert.equal(sec.normalizeSessionKey(tokenHash.toUpperCase()), tokenHash);
 });
+
+// Test 42: Compressed gzip Transfer Verifies receivedDecompressedBytes === rawFileSize
+test('compressed gzip chunk transfer passes receivedDecompressedBytes === rawFileSize when wireBytes !== rawFileSize', async () => {
+  const { gzipBytes, gunzipBytes, packChunkFrame, unpackChunkFrame } = await import('../lib/webrtc/frameCodec.ts');
+  const { sha256Bytes } = await import('../lib/crypto/sessionCrypto.ts');
+
+  const rawText = JSON.stringify({ records: Array.from({ length: 80 }, (_, i) => ({ id: i, label: 'sharebridge-gzip-test' })) });
+  const rawBytes = new TextEncoder().encode(rawText);
+  const rawFileSize = rawBytes.byteLength;
+  const digest = await sha256Bytes(rawBytes);
+
+  const compressedWire = await gzipBytes(rawBytes);
+  assert.notEqual(compressedWire.byteLength, rawFileSize);
+  assert.ok(compressedWire.byteLength < rawFileSize);
+
+  const frame = packChunkFrame({
+    isCompressed: true,
+    isEncrypted: false,
+    streamId: 0,
+    fileIndex: 0,
+    rawOffset: 0,
+    rawLength: rawFileSize,
+    sha256: digest,
+    payload: compressedWire
+  });
+
+  const unpacked = unpackChunkFrame(frame);
+  assert.equal(unpacked.header.isCompressed, true);
+  const decompressed = await gunzipBytes(unpacked.payload);
+  const receivedDecompressedBytes = decompressed.byteLength;
+
+  assert.equal(receivedDecompressedBytes, rawFileSize);
+  assert.equal(new TextDecoder().decode(decompressed), rawText);
+});
+
+// Test 43: Sequential Async Write Queue Drains Before EOF Verification
+test('sequential async write queue drains all queued chunks before EOF close and size check', async () => {
+  const events = [];
+  const written = [];
+  let writeChain = Promise.resolve();
+  let endReceived = false;
+  let receivedDecompressedBytes = 0;
+  let finalized = false;
+  const rawFileSize = 30;
+
+  const writer = {
+    async write(chunk) {
+      await new Promise((r) => setTimeout(r, 15));
+      written.push(...chunk);
+      events.push(`write:${chunk.byteLength}`);
+    },
+    async close() {
+      events.push('close');
+    }
+  };
+
+  async function maybeFinalize() {
+    if (finalized || !endReceived || receivedDecompressedBytes < rawFileSize) return;
+    finalized = true;
+    await writer.close();
+    assert.equal(receivedDecompressedBytes, rawFileSize);
+    assert.equal(written.length, rawFileSize);
+    events.push('verified');
+  }
+
+  // Enqueue 3 async binary chunks
+  for (const size of [10, 10, 10]) {
+    const chunk = new Uint8Array(size).fill(size);
+    writeChain = writeChain.then(async () => {
+      receivedDecompressedBytes += chunk.byteLength;
+      await writer.write(chunk);
+      await maybeFinalize();
+    });
+  }
+
+  // EOF arrives on controlChannel BEFORE the async writes finish
+  endReceived = true;
+  writeChain = writeChain.then(async () => {
+    await maybeFinalize();
+  });
+
+  await writeChain;
+  assert.deepEqual(events, ['write:10', 'write:10', 'write:10', 'close', 'verified']);
+});
+
+// Test 44: ICE Candidate Buffering Prior to setRemoteDescription & >10MB Threshold
+test('IceCandidateQueue buffers candidates prior to setRemoteDescription and flushes in order', async () => {
+  const source = (await readFile(new URL('../lib/webrtc/peerConnection.ts', import.meta.url), 'utf8'))
+    .replace(/^'use client';\r?\n/, '')
+    .replace("import { readSettings } from '@/lib/client/settings';", 'const readSettings = () => ({ allowRelayFallback: true, deviceName: "" });')
+    .replace("import type { IceRouteType } from '@/lib/types';", '');
+  const javascript = ts.transpile(source, {
+    module: ts.ModuleKind.ES2022,
+    target: ts.ScriptTarget.ES2022
+  });
+  const mod = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+
+  const queue = new mod.IceCandidateQueue();
+  const applied = [];
+  const fakePc = {
+    remoteDescription: null,
+    async addIceCandidate(c) {
+      if (!this.remoteDescription) throw new Error('InvalidStateError');
+      applied.push(c.candidate);
+    }
+  };
+
+  assert.equal(await queue.addOrQueue(fakePc, { candidate: 'cand-1' }), 'queued');
+  assert.equal(await queue.addOrQueue(fakePc, { candidate: 'cand-2' }), 'queued');
+  assert.equal(queue.size, 2);
+  assert.equal(applied.length, 0);
+
+  fakePc.remoteDescription = { type: 'offer', sdp: 'v=0' };
+  const flushedCount = await queue.flush(fakePc);
+  assert.equal(flushedCount, 2);
+  assert.equal(queue.size, 0);
+  assert.deepEqual(applied, ['cand-1', 'cand-2']);
+
+  assert.equal(await queue.addOrQueue(fakePc, { candidate: 'cand-3' }), 'added');
+  assert.deepEqual(applied, ['cand-1', 'cand-2', 'cand-3']);
+
+  const { MULTI_PC_THRESHOLD_BYTES, isCompressibleFile } = await import('../lib/webrtc/chunkTransfer.ts');
+  assert.equal(MULTI_PC_THRESHOLD_BYTES, 10 * 1024 * 1024);
+  assert.equal(isCompressibleFile('installer.exe'), false);
+});

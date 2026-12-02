@@ -1,5 +1,6 @@
 'use client';
 
+import { isCompressibleFile } from '@/lib/webrtc/chunkTransfer';
 import type { FileMeta } from '@/lib/types';
 
 const categories: Record<string, string> = {
@@ -39,6 +40,8 @@ export function fileMeta(file: File): FileMeta {
     id: crypto.randomUUID(),
     name: file.name.slice(0, 255),
     size: file.size,
+    rawFileSize: file.size,
+    isCompressed: isCompressibleFile(file.name),
     type: (file.type || 'application/octet-stream').slice(0, 120),
     extension: extensionOf(file.name)
   };

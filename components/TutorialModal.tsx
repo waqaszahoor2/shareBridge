@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { IconArrowLeft, IconArrowRight, IconCheck, IconClose, IconFile, IconLock, IconQrCode } from './Icons';
+import { IconCheck, IconClose, IconFile, IconLock, IconQrCode } from './Icons';
 
 const TUTORIAL_KEY = 'peerbridge_tutorial_seen_v1';
 
@@ -189,8 +189,7 @@ export default function TutorialModal({
                 className="button buttonGhost buttonSmall"
                 onClick={() => setCurrentStep((prev) => prev - 1)}
               >
-                <IconArrowLeft />
-                <span>Back</span>
+                Back
               </button>
             )}
           </div>
@@ -202,8 +201,7 @@ export default function TutorialModal({
                 className="button buttonPrimary buttonSmall"
                 onClick={() => setCurrentStep((prev) => prev + 1)}
               >
-                <span>Next Step</span>
-                <IconArrowRight />
+                Next Step
               </button>
             ) : (
               <button
@@ -211,8 +209,7 @@ export default function TutorialModal({
                 className="button buttonPrimary buttonSmall"
                 onClick={handleDismiss}
               >
-                <span>Start Sharing</span>
-                <IconArrowRight />
+                Start Sharing
               </button>
             )}
           </div>

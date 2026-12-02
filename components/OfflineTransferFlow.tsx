@@ -6,7 +6,9 @@ import { fileMeta } from '@/lib/client/files';
 import { useWakeLock } from '@/lib/client/useWakeLock';
 import type { FileMeta } from '@/lib/types';
 import { sendControl } from '@/lib/webrtc/dataChannel';
+import { isChunkFrame } from '@/lib/webrtc/frameCodec';
 import { sendSelectedFiles } from '@/lib/webrtc/sender';
+import { TransferWorkerBridge } from '@/lib/webrtc/workerBridge';
 import { validateIncomingManifest, triggerFileDownload } from '@/lib/webrtc/receiver';
 import { createOfflinePairingCode, decodeOfflineDescription, encodeOfflineDescription, waitForIceGathering } from '@/lib/webrtc/offlinePairing';
 import CodeInput from './CodeInput';
@@ -18,7 +20,15 @@ import TransferProgress from './TransferProgress';
 
 type OfflineRole = 'send' | 'receive';
 type OfflineStep = 'choose' | 'offer' | 'answer' | 'connected' | 'transferring' | 'completed';
-type ActiveFile = { meta: FileMeta; chunks: ArrayBuffer[]; received: number; nextAck: number };
+type ActiveFile = {
+  meta: FileMeta;
+  rawFileSize: number;
+  chunks: ArrayBuffer[];
+  received: number;
+  nextAck: number;
+  endReceived: boolean;
+  finalized: boolean;
+};
 type ReceivedDownload = { id: string; name: string; blob: Blob };
 
 const MAX_OFFLINE_BYTES = 256 * 1024 * 1024;
@@ -46,6 +56,7 @@ export default function OfflineTransferFlow() {
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const controlRef = useRef<RTCDataChannel | null>(null);
   const dataRef = useRef<RTCDataChannel | null>(null);
+  const workerBridgeRef = useRef<TransferWorkerBridge | null>(null);
   const activeFileRef = useRef<ActiveFile | null>(null);
   const ackedRef = useRef<Record<string, number>>({});
   const savedRef = useRef<Record<string, boolean>>({});
@@ -64,6 +75,8 @@ export default function OfflineTransferFlow() {
     try { controlRef.current?.close(); } catch {}
     try { dataRef.current?.close(); } catch {}
     try { pcRef.current?.close(); } catch {}
+    workerBridgeRef.current?.dispose();
+    workerBridgeRef.current = null;
     controlRef.current = null;
     dataRef.current = null;
     pcRef.current = null;
@@ -124,6 +137,7 @@ export default function OfflineTransferFlow() {
   }
 
   async function createLocalPeerConnection() {
+    workerBridgeRef.current ??= new TransferWorkerBridge();
     const pc = new RTCPeerConnection({ iceServers: [], iceCandidatePoolSize: 0 });
     pcRef.current = pc;
     configureChannels(pc);
@@ -206,6 +220,7 @@ export default function OfflineTransferFlow() {
         pc,
         ackedRef,
         savedRef,
+        workerBridge: workerBridgeRef.current ?? undefined,
         isCancelled: () => !pcRef.current,
         onFileStart: (fileId) => setActiveFileName(files.find((item) => item.meta.id === fileId)?.meta.name ?? ''),
         onProgress: (_id, _offset, total, currentSpeed, currentEta) => {
@@ -247,25 +262,25 @@ export default function OfflineTransferFlow() {
       } else if (message.kind === 'file-start' && role === 'receive' && message.file) {
         const meta = incomingRef.current.find((file) => file.id === message.file?.id);
         if (!meta) throw new Error('The sender started a file that was not approved.');
-        activeFileRef.current = { meta, chunks: [], received: 0, nextAck: ACK_STEP };
+        const rawFileSize = (message as { rawFileSize?: number }).rawFileSize ?? meta.rawFileSize ?? meta.size;
+        activeFileRef.current = {
+          meta,
+          rawFileSize,
+          chunks: [],
+          received: 0,
+          nextAck: ACK_STEP,
+          endReceived: false,
+          finalized: false
+        };
         setActiveFileName(meta.name);
       } else if (message.kind === 'file-end' && role === 'receive' && message.fileId) {
         const active = activeFileRef.current;
-        if (!active || active.meta.id !== message.fileId || active.received !== active.meta.size) {
+        if (!active || active.meta.id !== message.fileId) {
           throw new Error('The received file is incomplete or does not match the approved file.');
         }
-        activeFileRef.current = null;
+        active.endReceived = true;
         writeChainRef.current = writeChainRef.current.then(async () => {
-          const blob = new Blob(active.chunks, { type: active.meta.type });
-          setReceivedDownloads((downloads) => [
-            ...downloads.filter((file) => file.id !== active.meta.id),
-            { id: active.meta.id, name: active.meta.name, blob }
-          ]);
-          triggerFileDownload(blob, active.meta.name);
-          if (!sendControl(control, { kind: 'chunk-ack', fileId: active.meta.id, receivedBytes: active.received }) ||
-              !sendControl(control, { kind: 'file-saved', fileId: active.meta.id })) {
-            throw new Error('Could not acknowledge the saved file.');
-          }
+          await finalizeOfflineFile(control, active);
         });
         await writeChainRef.current;
       } else if (message.kind === 'chunk-ack' && message.fileId && Number.isFinite(message.receivedBytes)) {
@@ -273,8 +288,10 @@ export default function OfflineTransferFlow() {
       } else if (message.kind === 'file-saved' && message.fileId) {
         savedRef.current[message.fileId] = true;
       } else if (message.kind === 'all-complete' && role === 'receive') {
-        setStep('completed');
-        setStatus('All files received and downloaded.');
+        writeChainRef.current = writeChainRef.current.then(() => {
+          setStep('completed');
+          setStatus('All files received and downloaded.');
+        });
       } else if (message.kind === 'error') {
         throw new Error(message.message || 'The peer reported a transfer error.');
       }
@@ -287,27 +304,55 @@ export default function OfflineTransferFlow() {
     }
   }
 
+  async function finalizeOfflineFile(control: RTCDataChannel, active: ActiveFile) {
+    if (active.finalized || !active.endReceived) return;
+    if (active.received < active.rawFileSize) return;
+    if (active.received > active.rawFileSize) {
+      throw new Error('The received file size exceeds the expected raw file size.');
+    }
+    active.finalized = true;
+    activeFileRef.current = null;
+    const blob = new Blob(active.chunks, { type: active.meta.type });
+    setReceivedDownloads((downloads) => [
+      ...downloads.filter((file) => file.id !== active.meta.id),
+      { id: active.meta.id, name: active.meta.name, blob }
+    ]);
+    triggerFileDownload(blob, active.meta.name);
+    if (!sendControl(control, { kind: 'chunk-ack', fileId: active.meta.id, receivedBytes: active.received }) ||
+        !sendControl(control, { kind: 'file-saved', fileId: active.meta.id })) {
+      throw new Error('Could not acknowledge the saved file.');
+    }
+  }
+
   function handleBinary(control: RTCDataChannel, data: RTCDataChannel, chunk: ArrayBuffer) {
-    const active = activeFileRef.current;
-    if (!active || stepRef.current !== 'transferring') return;
-    active.received += chunk.byteLength;
-    if (active.received > active.meta.size) {
-      setError(`Received too much data for "${active.meta.name}".`);
-      cleanup();
-      return;
-    }
-    active.chunks.push(chunk);
-    totalReceivedRef.current += chunk.byteLength;
-    const received = active.received;
-    if (received >= active.nextAck || received === active.meta.size) {
-      active.nextAck = received + ACK_STEP;
-      if (!sendControl(control, { kind: 'chunk-ack', fileId: active.meta.id, receivedBytes: received })) {
-        setError('Could not acknowledge received bytes.');
-        cleanup();
-        return;
+    if (stepRef.current !== 'transferring') return;
+    writeChainRef.current = writeChainRef.current.then(async () => {
+      const active = activeFileRef.current;
+      if (!active || stepRef.current !== 'transferring') return;
+      let rawChunk = chunk;
+      if (isChunkFrame(chunk) && workerBridgeRef.current) {
+        const unpacked = await workerBridgeRef.current.unpackChunk(chunk);
+        rawChunk = unpacked.data;
       }
-    }
-    setReceivedBytes(totalReceivedRef.current);
+      active.received += rawChunk.byteLength;
+      if (active.received > active.rawFileSize) {
+        throw new Error(`Received too much data for "${active.meta.name}".`);
+      }
+      active.chunks.push(rawChunk);
+      totalReceivedRef.current += rawChunk.byteLength;
+      const received = active.received;
+      if (received >= active.nextAck || received === active.rawFileSize) {
+        active.nextAck = received + ACK_STEP;
+        if (!sendControl(control, { kind: 'chunk-ack', fileId: active.meta.id, receivedBytes: received })) {
+          throw new Error('Could not acknowledge received bytes.');
+        }
+      }
+      setReceivedBytes(totalReceivedRef.current);
+      await finalizeOfflineFile(control, active);
+    }).catch((cause) => {
+      setError(cause instanceof Error ? cause.message : 'Offline transfer failed.');
+      cleanup();
+    });
   }
 
   function reset() {

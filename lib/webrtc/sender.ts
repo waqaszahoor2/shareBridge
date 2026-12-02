@@ -10,9 +10,9 @@ import {
   computeContiguousByteRanges,
   isCompressibleFile,
   MULTI_PC_THRESHOLD_BYTES,
-  waitForFileSaved,
-  waitForReceiverAck
+  waitForFileSaved
 } from './chunkTransfer';
+import { sha256Hex } from '@/lib/crypto/sessionCrypto';
 import { getIceRoute } from './peerConnection';
 import type { TransferWorkerBridge } from './workerBridge';
 import { streamFilesAsZip } from './zip';
@@ -125,6 +125,8 @@ export async function sendSelectedFiles(args: {
             kind: 'file-start',
             file: item.meta,
             chunkSize,
+            rawFileSize: item.meta.rawFileSize ?? item.file.size,
+            isCompressed: false,
             startOffset: 0,
             streamCount: 1,
             isStreamedZip: true
@@ -141,7 +143,6 @@ export async function sendSelectedFiles(args: {
           isCancelled,
           onChunk: async (chunk) => {
             await waitForBuffer(channel, BUFFER_HIGH_WATER_MARK, BUFFER_LOW_THRESHOLD);
-            await waitForReceiverAck(item.meta.id, zipOffset, ackedRef.current, isCancelled);
             if (channel.readyState !== 'open') {
               throw new Error('Transfer connection lost. WebRTC data channel was closed.');
             }
@@ -179,11 +180,14 @@ export async function sendSelectedFiles(args: {
       const streamChannels = useParallel ? [channel, ...openParallel].slice(0, 4) : [channel];
       activeStreams = streamChannels.length;
 
+      const compressible = isCompressibleFile(item.meta.name);
       if (
         !sendControl(controlChannel, {
           kind: 'file-start',
           file: item.meta,
           chunkSize,
+          rawFileSize: item.meta.rawFileSize ?? item.file.size,
+          isCompressed: compressible,
           startOffset,
           streamCount: activeStreams
         })
@@ -192,7 +196,6 @@ export async function sendSelectedFiles(args: {
       }
       onFileStart(item.meta.id);
 
-      const compressible = isCompressibleFile(item.meta.name);
       const ranges = computeContiguousByteRanges(item.file.size, startOffset, activeStreams);
       let fileBytesTransferred = startOffset;
 
@@ -205,7 +208,6 @@ export async function sendSelectedFiles(args: {
           while (offset < range.end) {
             if (isCancelled()) throw new Error('Transfer cancelled.');
             await waitForBuffer(streamChannel, BUFFER_HIGH_WATER_MARK, BUFFER_LOW_THRESHOLD);
-            await waitForReceiverAck(item.meta.id, fileBytesTransferred, ackedRef.current, isCancelled);
 
             if (streamChannel.readyState !== 'open') {
               throw new Error('Transfer connection lost. WebRTC data channel was closed.');
@@ -251,7 +253,14 @@ export async function sendSelectedFiles(args: {
         })
       );
 
-      if (!sendControl(controlChannel, { kind: 'file-end', fileId: item.meta.id, finalBytes: item.file.size })) {
+      let fileSha256: string | undefined;
+      if (item.file.size <= 64 * 1024 * 1024) {
+        try {
+          fileSha256 = await sha256Hex(new Uint8Array(await item.file.arrayBuffer()));
+        } catch {}
+      }
+
+      if (!sendControl(controlChannel, { kind: 'file-end', fileId: item.meta.id, finalBytes: item.file.size, sha256: fileSha256 })) {
         throw new Error('Could not finish file transfer because the connection closed.');
       }
       await waitForFileSaved(item.meta.id, savedRef.current, isCancelled);

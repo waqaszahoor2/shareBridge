@@ -9,9 +9,11 @@ export type TransferCheckpoint = {
   key: string;
   fileId: string;
   fileName: string;
+  rawFileSize: number;
   totalBytes: number;
   flushedByteOffset: number;
   opfsTempName: string;
+  sha256?: string;
   hash?: string;
   updatedAt: number;
 };

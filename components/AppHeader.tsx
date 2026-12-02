@@ -12,7 +12,6 @@ import {
 } from '@/lib/client/theme';
 import {
   IconArrowDown,
-  IconArrowRight,
   IconArrowUp,
   IconCheck,
   IconClock,
@@ -180,7 +179,6 @@ export default function AppHeader() {
 
             <Link className="button buttonPrimary buttonSmall desktopSendBtn" href={actionHref}>
               <span>{actionLabel}</span>
-              {isSendPage ? <IconArrowDown /> : <IconArrowRight />}
             </Link>
 
             <button
