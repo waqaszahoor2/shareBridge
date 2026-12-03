@@ -2,6 +2,12 @@ import type { FileMeta } from '@/lib/types';
 import { safeFileName } from '@/lib/client/files';
 import { isCompressibleFile } from '@/lib/webrtc/chunkTransfer';
 
+export const SMALL_FILE_IN_MEMORY_LIMIT = 32 * 1024 * 1024;
+
+export function shouldReceiveFileInMemory(size: number): boolean {
+  return size <= SMALL_FILE_IN_MEMORY_LIMIT;
+}
+
 export function validateIncomingManifest(files: unknown): FileMeta[] {
   if (!Array.isArray(files) || files.length === 0 || files.length > 200) {
     throw new Error('Sender provided an invalid file list.');

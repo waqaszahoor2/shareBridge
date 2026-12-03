@@ -852,8 +852,10 @@ export default function SendFlow() {
       if (message.kind === 'decline' || message.kind === 'cancel') {
         cancelledRef.current = true;
         cleanupConnection();
-        setState(message.kind === 'decline' ? 'declined' : 'cancelled');
-        setPeerStatus(message.kind === 'decline' ? 'Receiver declined transfer' : 'Receiver cancelled transfer');
+        if (stateRef.current !== 'failed') {
+          setState(message.kind === 'decline' ? 'declined' : 'cancelled');
+          setPeerStatus(message.kind === 'decline' ? 'Receiver declined transfer' : 'Receiver cancelled transfer');
+        }
         return;
       }
 

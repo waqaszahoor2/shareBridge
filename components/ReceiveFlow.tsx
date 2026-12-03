@@ -37,7 +37,12 @@ import {
 } from '@/lib/webrtc/peerConnection';
 import { sha256Hex } from '@/lib/crypto/sessionCrypto';
 import { normalizeBinaryPayload, sendControl } from '@/lib/webrtc/dataChannel';
-import { assembleDownloadFromChunksOrOpfs, triggerFileDownload, validateIncomingManifest } from '@/lib/webrtc/receiver';
+import {
+  assembleDownloadFromChunksOrOpfs,
+  shouldReceiveFileInMemory,
+  triggerFileDownload,
+  validateIncomingManifest
+} from '@/lib/webrtc/receiver';
 import { checkBrowserCapabilities } from '@/lib/client/capability';
 import { clearSessionSnapshot, readSessionSnapshot, writeSessionSnapshot } from '@/lib/client/sessionStorage';
 import { recordTransferHistory } from '@/lib/client/history';
@@ -1148,6 +1153,8 @@ export default function ReceiveFlow() {
       };
     }
 
+    if (shouldReceiveFileInMemory(meta.size)) return null;
+
     if (supportsOriginPrivateFileSystem()) {
       try {
         const storage = navigator.storage as StorageManager & {
@@ -1342,11 +1349,12 @@ export default function ReceiveFlow() {
 
   function failIncomingTransfer(controlChannel: RTCDataChannel, dataChannel: RTCDataChannel, cause: Error) {
     if (cancelledRef.current || stateRef.current === 'failed') return;
-    sendControl(controlChannel, { kind: 'error', message: cause.message });
+    const message = cause.message.trim() || `${cause.name || 'Storage error'} while saving the received file.`;
+    sendControl(controlChannel, { kind: 'error', message });
     sendControl(controlChannel, { kind: 'cancel' });
     cleanupConnection(false);
     setState('failed');
-    setError(cause.message);
+    setError(message);
     setErrorReasons([
       'Check that the receiving device has enough free storage',
       'Keep both devices awake and connected, then re-enter the code to resume from your OPFS checkpoint'

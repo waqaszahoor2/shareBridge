@@ -941,6 +941,22 @@ test('assembleDownloadFromChunksOrOpfs falls back cleanly when OPFS/showSaveFile
   assert.equal(await result.blob.text(), 'ABCDE');
 });
 
+test('receiver keeps small files in memory and reserves OPFS for larger files', async () => {
+  const source = (await readFile(new URL('../lib/webrtc/receiver.ts', import.meta.url), 'utf8'))
+    .replace(/^import type .*;\r?\n/, '')
+    .replace("import { safeFileName } from '@/lib/client/files';", 'const safeFileName = (n) => n;')
+    .replace("import { isCompressibleFile } from '@/lib/webrtc/chunkTransfer';", 'const isCompressibleFile = () => false;');
+  const javascript = ts.transpile(source, {
+    module: ts.ModuleKind.ES2022,
+    target: ts.ScriptTarget.ES2022
+  });
+  const mod = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+
+  assert.equal(mod.shouldReceiveFileInMemory(2 * 1024 * 1024), true);
+  assert.equal(mod.shouldReceiveFileInMemory(mod.SMALL_FILE_IN_MEMORY_LIMIT), true);
+  assert.equal(mod.shouldReceiveFileInMemory(mod.SMALL_FILE_IN_MEMORY_LIMIT + 1), false);
+});
+
 // Test 47: Adaptive Network Profile Scales Chunk Size, Buffers & ACK Window to User Internet Quality
 test('computeAdaptiveNetworkProfile scales chunks and buffer limits across fast, standard, and slow networks', async () => {
   const { computeAdaptiveNetworkProfile } = await import('../lib/webrtc/chunkTransfer.ts');
