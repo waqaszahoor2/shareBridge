@@ -133,16 +133,6 @@ export function IconQrCode(props: IconProps) {
   );
 }
 
-export function IconWifi(props: IconProps) {
-  return (
-    <BaseIcon {...props}>
-      <path d="M2.5 6.5a8 8 0 0 1 11 0" />
-      <path d="M5 9a4.5 4.5 0 0 1 6 0" />
-      <circle cx="8" cy="12" r="0.75" fill="currentColor" />
-    </BaseIcon>
-  );
-}
-
 export function IconLock(props: IconProps) {
   return (
     <BaseIcon {...props}>

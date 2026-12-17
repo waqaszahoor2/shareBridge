@@ -1,0 +1,273 @@
+import type { FileMeta } from '@/lib/types';
+
+/**
+ * Encrypted relay fallback protocol.
+ *
+ * When a direct WebRTC connection cannot be established (different networks,
+ * symmetric NAT, no TURN server configured), file data moves through the
+ * existing session store as an ordered stream of items:
+ *
+ *   seq 0..N, each item is either an encrypted chunk frame (the same
+ *   AES-256-GCM frame format used on the WebRTC data channel) or a small
+ *   control event (file-start / file-end / all-complete / cancel).
+ *
+ * The server only ever stores ciphertext plus file metadata (names/sizes,
+ * which it already holds for the session). ECDH public keys are exchanged
+ * through the relay endpoint; as with WebRTC signaling, the server could in
+ * principle substitute a public key, so paired-device identity signatures
+ * are carried and verified when present.
+ *
+ * Flow control: the sender may run at most RELAY_WINDOW items ahead of the
+ * receiver's acknowledged sequence, which bounds server storage per session
+ * to roughly RELAY_WINDOW * RELAY_MAX_CHUNK_BYTES. Acknowledged items are
+ * deleted immediately.
+ */
+
+export const RELAY_WINDOW = 8;
+export const RELAY_MIN_CHUNK_BYTES = 16 * 1024;
+export const RELAY_MAX_CHUNK_BYTES = 256 * 1024;
+export const RELAY_INITIAL_CHUNK_BYTES = 64 * 1024;
+/** Base64 inflates by 4/3; frame header + GCM overhead is under 128 bytes. */
+export const RELAY_MAX_ITEM_BASE64_LENGTH = Math.ceil((RELAY_MAX_CHUNK_BYTES + 1024) / 3) * 4;
+export const RELAY_MAX_BODY_BYTES = 512 * 1024;
+
+export type RelayEvent =
+  | {
+      kind: 'file-start';
+      file: FileMeta;
+      rawFileSize: number;
+      isCompressed: boolean;
+      startOffset: number;
+    }
+  | { kind: 'file-end'; fileId: string; finalBytes: number; sha256?: string }
+  | { kind: 'all-complete' }
+  | { kind: 'cancel'; reason?: string };
+
+export type RelayItem =
+  | { seq: number; kind: 'chunk'; data: string }
+  | { seq: number; kind: 'event'; event: RelayEvent };
+
+export type RelayStatus = 'offered' | 'accepted' | 'complete' | 'cancelled';
+
+export type RelayIdentity = {
+  deviceId?: string;
+  deviceName?: string;
+  ecdsaPublicKey?: JsonWebKey;
+  signature?: string;
+};
+
+export type RelayState = {
+  status: RelayStatus;
+  senderPublicKey: JsonWebKey;
+  receiverPublicKey?: JsonWebKey;
+  senderIdentity?: RelayIdentity;
+  receiverIdentity?: RelayIdentity;
+  manifest: FileMeta[];
+  resumeOffsets: Record<string, number>;
+  ackedSeq: number;
+  maxSeq: number;
+  createdAt: number;
+  updatedAt: number;
+};
+
+const MAX_FILES = 200;
+const MAX_SINGLE_FILE_SIZE = 50 * 1024 * 1024 * 1024;
+
+/**
+ * Shared manifest validation used by the receiver (direct + relay) and by
+ * the relay endpoint. Zero-byte files are valid.
+ */
+export function validateFileManifest(files: unknown): FileMeta[] | null {
+  if (!Array.isArray(files) || files.length === 0 || files.length > MAX_FILES) return null;
+  const seen = new Set<string>();
+  const out: FileMeta[] = [];
+  for (const item of files) {
+    const value = item as Partial<FileMeta> | null;
+    if (
+      !value ||
+      typeof value.id !== 'string' ||
+      value.id.length === 0 ||
+      value.id.length > 80 ||
+      seen.has(value.id) ||
+      typeof value.name !== 'string' ||
+      value.name.length === 0 ||
+      value.name.length > 255 ||
+      typeof value.size !== 'number' ||
+      !Number.isSafeInteger(value.size) ||
+      value.size < 0 ||
+      value.size > MAX_SINGLE_FILE_SIZE
+    ) {
+      return null;
+    }
+    seen.add(value.id);
+    const rawFileSize =
+      typeof value.rawFileSize === 'number' &&
+      Number.isSafeInteger(value.rawFileSize) &&
+      value.rawFileSize >= 0
+        ? value.rawFileSize
+        : value.size;
+    out.push({
+      id: value.id,
+      name: value.name,
+      size: value.size,
+      rawFileSize,
+      isCompressed: value.isCompressed === true,
+      type: typeof value.type === 'string' ? value.type.slice(0, 120) : 'application/octet-stream',
+      extension: typeof value.extension === 'string' ? value.extension.slice(0, 12) : '',
+      ...(typeof value.relativePath === 'string'
+        ? { relativePath: value.relativePath.slice(0, 512) }
+        : {}),
+      ...(value.isStreamedZip === true ? { isStreamedZip: true } : {})
+    });
+  }
+  return out;
+}
+
+export function isValidEcdhPublicKeyJwk(value: unknown): value is JsonWebKey {
+  if (!value || typeof value !== 'object') return false;
+  const jwk = value as JsonWebKey;
+  return (
+    jwk.kty === 'EC' &&
+    jwk.crv === 'P-256' &&
+    typeof jwk.x === 'string' &&
+    jwk.x.length >= 40 &&
+    jwk.x.length <= 64 &&
+    typeof jwk.y === 'string' &&
+    jwk.y.length >= 40 &&
+    jwk.y.length <= 64
+  );
+}
+
+export function sanitizeRelayIdentity(value: unknown): RelayIdentity | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const raw = value as Record<string, unknown>;
+  const identity: RelayIdentity = {};
+  if (typeof raw.deviceId === 'string') identity.deviceId = raw.deviceId.slice(0, 80);
+  if (typeof raw.deviceName === 'string') identity.deviceName = raw.deviceName.slice(0, 80);
+  if (typeof raw.signature === 'string' && raw.signature.length <= 512) {
+    identity.signature = raw.signature;
+  }
+  if (raw.ecdsaPublicKey && typeof raw.ecdsaPublicKey === 'object') {
+    const jwk = raw.ecdsaPublicKey as JsonWebKey;
+    if (
+      jwk.kty === 'EC' &&
+      jwk.crv === 'P-256' &&
+      typeof jwk.x === 'string' &&
+      jwk.x.length <= 64 &&
+      typeof jwk.y === 'string' &&
+      jwk.y.length <= 64
+    ) {
+      identity.ecdsaPublicKey = { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y };
+    }
+  }
+  return Object.keys(identity).length ? identity : undefined;
+}
+
+export function validateRelayEvent(value: unknown, manifest: FileMeta[]): RelayEvent | null {
+  if (!value || typeof value !== 'object') return null;
+  const raw = value as Record<string, unknown>;
+
+  if (raw.kind === 'all-complete') return { kind: 'all-complete' };
+  if (raw.kind === 'cancel') {
+    return {
+      kind: 'cancel',
+      ...(typeof raw.reason === 'string' ? { reason: raw.reason.slice(0, 200) } : {})
+    };
+  }
+
+  if (raw.kind === 'file-start') {
+    const files = validateFileManifest([raw.file]);
+    if (!files) return null;
+    const file = files[0];
+    if (!manifest.some((item) => item.id === file.id)) return null;
+    const rawFileSize =
+      typeof raw.rawFileSize === 'number' &&
+      Number.isSafeInteger(raw.rawFileSize) &&
+      raw.rawFileSize >= 0
+        ? raw.rawFileSize
+        : file.rawFileSize;
+    const startOffset =
+      typeof raw.startOffset === 'number' &&
+      Number.isSafeInteger(raw.startOffset) &&
+      raw.startOffset >= 0
+        ? Math.min(raw.startOffset, rawFileSize)
+        : 0;
+    return {
+      kind: 'file-start',
+      file,
+      rawFileSize,
+      isCompressed: raw.isCompressed === true,
+      startOffset
+    };
+  }
+
+  if (raw.kind === 'file-end') {
+    if (typeof raw.fileId !== 'string' || !manifest.some((item) => item.id === raw.fileId)) {
+      return null;
+    }
+    if (
+      typeof raw.finalBytes !== 'number' ||
+      !Number.isSafeInteger(raw.finalBytes) ||
+      raw.finalBytes < 0
+    ) {
+      return null;
+    }
+    const sha256 =
+      typeof raw.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(raw.sha256)
+        ? raw.sha256.toLowerCase()
+        : undefined;
+    return {
+      kind: 'file-end',
+      fileId: raw.fileId,
+      finalBytes: raw.finalBytes,
+      ...(sha256 ? { sha256 } : {})
+    };
+  }
+
+  return null;
+}
+
+export function validateResumeOffsets(
+  value: unknown,
+  manifest: FileMeta[]
+): Record<string, number> {
+  const offsets: Record<string, number> = {};
+  if (!value || typeof value !== 'object') return offsets;
+  const raw = value as Record<string, unknown>;
+  for (const file of manifest) {
+    const offset = raw[file.id];
+    if (typeof offset === 'number' && Number.isSafeInteger(offset) && offset > 0) {
+      offsets[file.id] = Math.min(offset, file.rawFileSize ?? file.size);
+    }
+  }
+  return offsets;
+}
+
+export function isValidRelayChunkData(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= RELAY_MAX_ITEM_BASE64_LENGTH &&
+    /^[A-Za-z0-9+/]+={0,2}$/.test(value)
+  );
+}
+
+/**
+ * Adapt relay chunk size to observed upload duration so slow links use small
+ * pieces that complete and acknowledge quickly, while fast links grow.
+ */
+export function adaptRelayChunkSize(currentBytes: number, putDurationMs: number): number {
+  const current = Math.max(RELAY_MIN_CHUNK_BYTES, Math.min(RELAY_MAX_CHUNK_BYTES, currentBytes));
+  if (!Number.isFinite(putDurationMs) || putDurationMs < 0) return current;
+  let next = current;
+  if (putDurationMs > 2_500) next = Math.floor(current / 2);
+  else if (putDurationMs > 1_200) next = Math.floor(current * 0.75);
+  else if (putDurationMs < 400) next = Math.floor(current * 1.5);
+  else if (putDurationMs < 900) next = Math.floor(current * 1.25);
+  return Math.max(RELAY_MIN_CHUNK_BYTES, Math.min(RELAY_MAX_CHUNK_BYTES, next));
+}
+
+/** Sender may put `seq` only while it is inside the unacknowledged window. */
+export function relaySeqWithinWindow(seq: number, ackedSeq: number): boolean {
+  return Number.isSafeInteger(seq) && seq > ackedSeq && seq <= ackedSeq + RELAY_WINDOW;
+}

@@ -14,7 +14,7 @@ const stateLabels: Record<TransferState, { label: string; tone: string }> = {
   'creating-session': { label: 'Creating Session', tone: 'info' },
   'waiting-for-receiver': { label: 'Waiting for Receiver', tone: 'warning' },
   joining: { label: 'Joining Room', tone: 'info' },
-  connecting: { label: 'Connecting WebRTC', tone: 'info' },
+  connecting: { label: 'Connecting', tone: 'info' },
   'waiting-for-sender-approval': { label: 'Waiting for Approval', tone: 'warning' },
   'preparing-storage': { label: 'Preparing Stream', tone: 'info' },
   transferring: { label: 'Transferring', tone: 'active' },

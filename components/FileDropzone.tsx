@@ -29,7 +29,7 @@ export default function FileDropzone({ onFilesSelected, disabled = false, maxFil
     e.preventDefault();
     setIsDragOver(false);
     if (disabled) return;
-    const droppedFiles = Array.from(e.dataTransfer.files || []).filter((f) => f.size > 0);
+    const droppedFiles = Array.from(e.dataTransfer.files || []);
     if (droppedFiles.length > 0) {
       onFilesSelected(droppedFiles.slice(0, maxFiles), false);
     }
@@ -37,7 +37,7 @@ export default function FileDropzone({ onFilesSelected, disabled = false, maxFil
 
   function handleChange(e: ChangeEvent<HTMLInputElement>, fromFolder = false) {
     if (disabled) return;
-    const selected = Array.from(e.target.files || []).filter((f) => f.size > 0);
+    const selected = Array.from(e.target.files || []);
     if (selected.length > 0) {
       onFilesSelected(selected.slice(0, maxFiles), fromFolder);
     }
@@ -57,6 +57,7 @@ export default function FileDropzone({ onFilesSelected, disabled = false, maxFil
       aria-label="File dropzone"
       tabIndex={disabled ? -1 : 0}
       onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
         if (!disabled && (e.key === 'Enter' || e.key === ' ')) {
           e.preventDefault();
           inputRef.current?.click();
@@ -86,7 +87,7 @@ export default function FileDropzone({ onFilesSelected, disabled = false, maxFil
         <IconUpload width={24} height={24} />
       </div>
       <h3>Drop files here to share</h3>
-      <p className="dropzoneSub">or browse files and folders for direct encrypted streaming</p>
+      <p className="dropzoneSub">or browse files and folders for encrypted streaming</p>
       <div className="dropzoneActions">
         <button
           type="button"
@@ -116,7 +117,7 @@ export default function FileDropzone({ onFilesSelected, disabled = false, maxFil
       <div className="dropzoneMeta mono">
         <span>Up to {maxFiles} files</span>
         <span>·</span>
-        <span>Multi-stream &gt;20 MB</span>
+        <span>Multi-stream &gt;10 MB</span>
       </div>
     </div>
   );

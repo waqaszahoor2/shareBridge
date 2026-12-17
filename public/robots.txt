@@ -1,5 +1,5 @@
-# https://www.robotstxt.org/robotstxt.html
 User-agent: *
 Allow: /
+Disallow: /api/
 
-Sitemap: https://share-bridge-roan.vercel.app/sitemap.xml
+Sitemap: https://www.sharebridge.my.id/sitemap.xml

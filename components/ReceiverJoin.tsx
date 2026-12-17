@@ -72,7 +72,7 @@ export default function ReceiverJoin({ onJoin, disabled = false, loading = false
               setJoinLinkInput(e.target.value);
               if (validationError) setValidationError('');
             }}
-            placeholder="https://sharebridge.my.id/receive?code=..."
+            placeholder="123-456 or https://sharebridge.my.id/receive#secret=..."
             disabled={disabled || loading}
             autoFocus
           />

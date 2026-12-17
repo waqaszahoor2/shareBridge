@@ -7,11 +7,11 @@ const nextConfig = {
   productionBrowserSourceMaps: false,
   async headers() {
     const isDev = process.env.NODE_ENV !== 'production';
-    // WebRTC ICE/STUN/TURN requires broad connect-src; data channel is not HTTP so
-    // it isn't controlled by CSP, but the signaling fetch calls and STUN checks are.
+    // All fetch/SSE traffic is same-origin; STUN/TURN schemes are listed for
+    // completeness. No broad https: source is needed in production.
     const connectSrc = isDev
-      ? "connect-src 'self' ws: wss: stun: turn: http: https:"
-      : "connect-src 'self' wss: stun: turn: https:";
+      ? "connect-src 'self' ws: wss: stun: turn: turns: http: https:"
+      : "connect-src 'self' stun: turn: turns:";
     const csp = [
       "default-src 'self'",
       "base-uri 'self'",

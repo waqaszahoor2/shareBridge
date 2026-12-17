@@ -6,7 +6,7 @@ import { useRouter } from 'next/navigation';
 import { setPendingTransferFiles } from '@/lib/client/pendingFiles';
 import { parseJoinInput } from '@/lib/crypto/sessionCrypto';
 import { formatTransferCode, normalizeTransferCode } from '@/lib/utils/transferCode';
-import { IconFileText, IconQrCode, IconUpload, IconWifi } from './Icons';
+import { IconFileText, IconQrCode, IconUpload } from './Icons';
 
 export default function LandingTransferCard() {
   const router = useRouter();
@@ -17,7 +17,7 @@ export default function LandingTransferCard() {
   const [joinError, setJoinError] = useState('');
 
   function handleFiles(files: File[]) {
-    const usable = files.filter((f) => f.size > 0);
+    const usable = files;
     if (!usable.length) return;
     setPendingTransferFiles(usable);
     router.push('/send');
@@ -47,8 +47,12 @@ export default function LandingTransferCard() {
       setJoinError('Enter a 6-digit code or paste a Share Bridge receiver link.');
       return;
     }
-    const codeParam = parsed.kind === 'secret' ? parsed.secret : parsed.shortCode;
-    router.push(`/receive?code=${encodeURIComponent(codeParam)}`);
+    // Secrets go in the fragment so they never reach server logs.
+    router.push(
+      parsed.kind === 'secret'
+        ? `/receive#secret=${encodeURIComponent(parsed.secret)}`
+        : `/receive?code=${encodeURIComponent(parsed.shortCode)}`
+    );
   }
 
   return (
@@ -113,7 +117,7 @@ export default function LandingTransferCard() {
               <IconUpload width={20} height={20} />
             </div>
             <strong>Drop files to send</strong>
-            <span>or click to browse · zero server upload</span>
+            <span>or click to browse · end-to-end encrypted</span>
           </div>
 
           <div className="cardDivider"><span>or enter a code to receive</span></div>
@@ -139,9 +143,9 @@ export default function LandingTransferCard() {
               <IconFileText />
               <span>Share Text</span>
             </Link>
-            <Link href="/offline" className="cardActionLink">
+            <Link href="/receive" className="cardActionLink">
               <IconQrCode />
-              <span>QR / Offline Hotspot</span>
+              <span>Receive with Code</span>
             </Link>
           </div>
         </div>
@@ -171,9 +175,9 @@ export default function LandingTransferCard() {
               <IconQrCode />
               <span>Open Full Receiver</span>
             </Link>
-            <Link href="/offline" className="cardActionLink">
-              <IconWifi />
-              <span>Hotspot QR Pairing</span>
+            <Link href="/send" className="cardActionLink">
+              <IconUpload />
+              <span>Send Files</span>
             </Link>
           </div>
         </div>

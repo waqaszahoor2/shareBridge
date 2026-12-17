@@ -32,6 +32,16 @@ import {
 } from '@/lib/webrtc/peerConnection';
 import { sha256Hex } from '@/lib/crypto/sessionCrypto';
 import { sendControl } from '@/lib/webrtc/dataChannel';
+import {
+  base64ToArrayBuffer,
+  relayAccept,
+  relayRequest,
+  relayState,
+  sleep,
+  withRelayRetry,
+  type RelayCredentials
+} from '@/lib/client/relay';
+import type { RelayEvent, RelayState } from '@/lib/relay/protocol';
 import { triggerFileDownload, validateIncomingManifest } from '@/lib/webrtc/receiver';
 import { checkBrowserCapabilities } from '@/lib/client/capability';
 import { clearSessionSnapshot, readSessionSnapshot, writeSessionSnapshot } from '@/lib/client/sessionStorage';
@@ -203,6 +213,12 @@ export default function ReceiveFlow() {
   const statsIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const rtcInitiatedRef = useRef(false);
   const resumeOffsetsRef = useRef<Record<string, number>>({});
+  const relayStartedRef = useRef(false);
+  const userCancelledRef = useRef(false);
+  const relayWatcherActiveRef = useRef(false);
+  const relayDeadlineRef = useRef(0);
+  const completedFileIdsRef = useRef<Set<string>>(new Set());
+  const directConnectedRef = useRef(false);
 
   const totalBytes = useMemo(() => incoming.reduce((sum, file) => sum + file.size, 0), [incoming]);
   const totalProgress = totalBytes ? Math.min(100, (totalReceived / totalBytes) * 100) : 0;
@@ -346,27 +362,11 @@ export default function ReceiveFlow() {
     };
     window.addEventListener('visibilitychange', handleVisibilityChange);
 
-    const handleBeforeUnload = () => {
-      if (stateRef.current === 'waiting-for-sender-approval' || stateRef.current === 'joining') {
-        const sessionKey = sessionIdRef.current || codeRef.current;
-        if (sessionKey && resumeTokenRef.current) {
-          const payload = JSON.stringify({
-            code: sessionKey,
-            receiverId: receiverIdRef.current,
-            resumeToken: resumeTokenRef.current
-          });
-          if (typeof navigator !== 'undefined' && navigator.sendBeacon) {
-            navigator.sendBeacon('/api/session/release', payload);
-          }
-        }
-      }
-    };
-    window.addEventListener('beforeunload', handleBeforeUnload);
+    // No claim release on unload: snapshot + resume token let the receiver
+    // survive reload/network change; claim TTL frees the code otherwise.
 
     if (typeof window !== 'undefined' && caps.supported) {
-      const url = new URL(window.location.href);
-      const queryCode = url.searchParams.get('code') ?? '';
-      const parsed = parseJoinInput(queryCode);
+      const parsed = parseJoinInput(window.location.href);
       if (parsed.kind === 'secret') {
         void connectWithCode(parsed.secret);
       } else if (parsed.kind === 'short-code') {
@@ -400,13 +400,13 @@ export default function ReceiveFlow() {
 
     return () => {
       window.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('beforeunload', handleBeforeUnload);
       cleanupConnection();
     };
   }, []);
 
   function cleanupConnection(releaseClaim = false) {
     cancelledRef.current = true;
+    if (releaseClaim) relayWatcherActiveRef.current = false;
     if (connectionTimeoutRef.current) clearTimeout(connectionTimeoutRef.current);
     connectionTimeoutRef.current = null;
     if (statsIntervalRef.current) clearInterval(statsIntervalRef.current);
@@ -443,8 +443,10 @@ export default function ReceiveFlow() {
     try { channelRef.current?.close(); } catch {}
     try { controlChannelRef.current?.close(); } catch {}
     try { pcRef.current?.close(); } catch {}
-    workerBridgeRef.current?.dispose();
-    workerBridgeRef.current = null;
+    if (!relayStartedRef.current) {
+      workerBridgeRef.current?.dispose();
+      workerBridgeRef.current = null;
+    }
     channelRef.current = null;
     controlChannelRef.current = null;
     pcRef.current = null;
@@ -486,7 +488,7 @@ export default function ReceiveFlow() {
       const idx = payload.index;
       if (parallelPcsRef.current[idx]) return;
 
-      const pPc = await createPeerConnection();
+      const pPc = await createPeerConnection({ auth: { code: session.code, role: 'receiver', token: session.token } });
       const pChan = pPc.createDataChannel(`peerbridge-parallel-${idx}`, {
         negotiated: true,
         id: 10 + idx,
@@ -497,7 +499,7 @@ export default function ReceiveFlow() {
 
       pChan.onmessage = (event) => {
         if (event.data instanceof ArrayBuffer && controlChannelRef.current) {
-          enqueueBinary(controlChannelRef.current, pChan, event.data);
+          void enqueueBinary(controlChannelRef.current, pChan, event.data).catch(() => undefined);
         }
       };
 
@@ -556,31 +558,31 @@ export default function ReceiveFlow() {
   async function initWebRTCConnection(session: { code: string; token: string }) {
     if (rtcInitiatedRef.current) return;
     rtcInitiatedRef.current = true;
+    userCancelledRef.current = false;
     setState('connecting');
     setPeerStatus('Connecting WebRTC peer...');
+    startRelayWatcher(session);
 
     try {
-      workerBridgeRef.current = new TransferWorkerBridge();
-      const pc = await createPeerConnection();
+      if (!workerBridgeRef.current) workerBridgeRef.current = new TransferWorkerBridge();
+      const pc = await createPeerConnection({ auth: { code: session.code, role: 'receiver', token: session.token } });
       pcRef.current = pc;
 
+      const relayAllowed = readSettings().allowRelayFallback;
       connectionTimeoutRef.current = setTimeout(() => {
-        if (stateRef.current === 'connecting' || stateRef.current === 'joining') {
-          const relayEnabled = readSettings().allowRelayFallback;
+        if (directConnectedRef.current || relayStartedRef.current || userCancelledRef.current) return;
+        if (stateRef.current !== 'connecting' && stateRef.current !== 'joining') return;
+        if (relayAllowed) {
+          // Sender switches to the encrypted relay; watcher picks it up.
+          setPeerStatus('Direct connection blocked — waiting for encrypted relay fallback...');
+          relayDeadlineRef.current = Date.now() + 60_000;
+        } else {
           cleanupConnection(true);
           updateState('failed');
-          setError('WebRTC peer connection timed out after 90 seconds.');
-          setErrorReasons(
-            relayEnabled
-              ? [
-                  'Cross-network connections need a reachable TURN server when direct connectivity is blocked',
-                  'Configure TURN_URLS and TURN_SECRET, or static NEXT_PUBLIC_TURN_* credentials',
-                  'Check whether the TURN server allows UDP and TCP/TLS traffic'
-                ]
-              : isRelayDisabledErrorReasons()
-          );
+          setError('WebRTC peer connection timed out.');
+          setErrorReasons(isRelayDisabledErrorReasons());
         }
-      }, 90_000);
+      }, relayAllowed ? 15_000 : 90_000);
 
       pc.onicecandidate = (event) => {
         if (!event.candidate) return;
@@ -649,20 +651,15 @@ export default function ReceiveFlow() {
           setPeerStatus('Reconnecting peer network...');
         }
         if (pc.connectionState === 'failed') {
-          setPeerStatus('Connection interrupted');
-          if (!cancelledRef.current && stateRef.current !== 'completed') {
-            const relayEnabled = readSettings().allowRelayFallback;
+          if (relayStartedRef.current || userCancelledRef.current || stateRef.current === 'completed') return;
+          if (readSettings().allowRelayFallback) {
+            setPeerStatus('Network changed — switching to encrypted relay fallback...');
+            if (!relayDeadlineRef.current) relayDeadlineRef.current = Date.now() + 60_000;
+          } else if (!cancelledRef.current) {
             cleanupConnection(false);
             setState('failed');
             setError('The WebRTC connection was interrupted. OPFS progress has been checkpointed for resume.');
-            setErrorReasons(
-              relayEnabled
-                ? [
-                    'The direct network path failed and the TURN relay may be unavailable',
-                    'Re-join the session to resume from the exact interrupted byte offset'
-                  ]
-                : isRelayDisabledErrorReasons()
-            );
+            setErrorReasons(isRelayDisabledErrorReasons());
           }
         }
       };
@@ -703,6 +700,11 @@ export default function ReceiveFlow() {
     setState('joining');
     setPeerStatus('Connecting to session...');
     cancelledRef.current = false;
+    userCancelledRef.current = false;
+    relayStartedRef.current = false;
+    directConnectedRef.current = false;
+    relayDeadlineRef.current = 0;
+    completedFileIdsRef.current = new Set();
     rtcInitiatedRef.current = false;
     setPairSaved(false);
     setRemotePeerDevice(null);
@@ -787,6 +789,358 @@ export default function ReceiveFlow() {
     }
   }
 
+  function relayCredentials(session: { code: string; token: string }): RelayCredentials {
+    return { code: session.code, role: 'receiver', token: session.token };
+  }
+
+  /**
+   * Watches for the sender's encrypted relay offer while direct WebRTC is
+   * connecting and while it transfers, so a cross-network block or a
+   * mid-transfer network change switches to relay instead of failing.
+   */
+  function startRelayWatcher(session: { code: string; token: string }) {
+    if (relayWatcherActiveRef.current) return;
+    if (!readSettings().allowRelayFallback) return;
+    relayWatcherActiveRef.current = true;
+    void (async () => {
+      while (relayWatcherActiveRef.current && !userCancelledRef.current) {
+        if (stateRef.current === 'completed' || stateRef.current === 'failed') break;
+        try {
+          const result = await relayState(relayCredentials(session));
+          const relay = result.relay;
+          if (relay?.status === 'cancelled' && relayStartedRef.current) {
+            failIncomingTransfer(null, null, new Error('Sender cancelled the transfer.'));
+            break;
+          }
+          if (relay && relay.status !== 'cancelled' && !relayStartedRef.current) {
+            await acceptRelay(session, relay);
+            break;
+          }
+          if (
+            !relay &&
+            relayDeadlineRef.current &&
+            Date.now() > relayDeadlineRef.current &&
+            !directConnectedRef.current
+          ) {
+            cleanupConnection(true);
+            updateState('failed');
+            setPeerStatus('Not connected');
+            setError('Could not connect directly or through the relay fallback.');
+            setErrorReasons([
+              'Keep the sender page open and ask them to approve again',
+              'Check both devices are online, then re-enter the code'
+            ]);
+            break;
+          }
+        } catch {
+          // Network change / transient server error: keep watching.
+          if (!directConnectedRef.current && !relayStartedRef.current) {
+            setPeerStatus('Reconnecting...');
+          }
+        }
+        await sleep(1000);
+      }
+      relayWatcherActiveRef.current = false;
+    })();
+  }
+
+  async function computeRelayResumeOffsets(files: FileMeta[]): Promise<Record<string, number>> {
+    const offsets: Record<string, number> = {};
+    const parallelUsed = Object.keys(parallelPcsRef.current).length > 0;
+    for (const file of files) {
+      if (completedFileIdsRef.current.has(file.id)) {
+        offsets[file.id] = file.size;
+        continue;
+      }
+      if (file.isStreamedZip || parallelUsed) {
+        // Parallel streams can leave holes; restarting the file through the
+        // ordered relay is the only safe resume point.
+        offsets[file.id] = 0;
+        continue;
+      }
+      const active = activeFilesMapRef.current[file.id];
+      if (active) {
+        offsets[file.id] = Math.min(file.size, active.maxWrittenEnd);
+        continue;
+      }
+      offsets[file.id] = resumeOffsetsRef.current[file.id] ?? 0;
+      if (supportsOriginPrivateFileSystem() && file.size > 0) {
+        try {
+          const checkpoint = await getTransferCheckpoint(file.name, file.size);
+          if (checkpoint && checkpoint.flushedByteOffset > offsets[file.id]) {
+            const storage = navigator.storage as StorageManager & {
+              getDirectory: () => Promise<DirectoryHandleLike>;
+            };
+            const root = await storage.getDirectory();
+            const handle = await root.getFileHandle(checkpoint.opfsTempName, { create: false });
+            const existing = await handle.getFile();
+            offsets[file.id] = Math.min(file.size, checkpoint.flushedByteOffset, existing.size);
+          }
+        } catch {}
+      }
+    }
+    return offsets;
+  }
+
+  async function acceptRelay(session: { code: string; token: string }, relay: RelayState) {
+    if (relayStartedRef.current || userCancelledRef.current) return;
+    relayStartedRef.current = true;
+    cancelledRef.current = false;
+    try {
+      const files = validateIncomingManifest(relay.manifest);
+      incomingRef.current = files;
+      totalBytesRef.current = files.reduce((sum, file) => sum + file.size, 0);
+      setIncoming(files);
+      if (
+        !directoryRef.current &&
+        files.some((file) => file.size > MAX_IN_MEMORY_FILE_SIZE) &&
+        !supportsOriginPrivateFileSystem()
+      ) {
+        throw new Error(
+          'This browser cannot stream large files to disk. Choose a save folder before joining, or use a browser that supports private file storage.'
+        );
+      }
+
+      const resumeOffsets = await computeRelayResumeOffsets(files);
+      resumeOffsetsRef.current = resumeOffsets;
+      const alreadyReceived = files.reduce(
+        (sum, file) => sum + Math.min(file.size, resumeOffsets[file.id] ?? 0),
+        0
+      );
+      totalReceivedRef.current = alreadyReceived;
+      setTotalReceived(alreadyReceived);
+      startedAtRef.current = performance.now();
+      lastUiRef.current = performance.now();
+
+      if (!workerBridgeRef.current) workerBridgeRef.current = new TransferWorkerBridge();
+      const receiverPair = await generateEcdhKeyPair();
+      const senderPub = await importEcdhPublicKey(relay.senderPublicKey);
+      const aesKey = await deriveSessionAesKey(
+        receiverPair.privateKey,
+        senderPub,
+        sessionSecretRef.current || undefined
+      );
+      await workerBridgeRef.current.setKey(aesKey);
+
+      if (relay.senderIdentity?.deviceId && relay.senderIdentity.ecdsaPublicKey && relay.senderIdentity.signature) {
+        const valid = await verifyDeviceChallenge(
+          relay.senderIdentity.ecdsaPublicKey,
+          relay.senderIdentity.signature,
+          JSON.stringify(relay.senderPublicKey)
+        ).catch(() => false);
+        if (valid) {
+          setRemotePeerDevice({
+            deviceId: relay.senderIdentity.deviceId,
+            deviceName: relay.senderIdentity.deviceName || 'Sender Browser',
+            fingerprint: relay.senderIdentity.deviceId.slice(0, 16).toUpperCase(),
+            ecdhPublicKeyJwk: relay.senderPublicKey,
+            ecdsaPublicKeyJwk: relay.senderIdentity.ecdsaPublicKey,
+            pairedAt: Date.now(),
+            lastSeenAt: Date.now()
+          });
+        }
+      }
+
+      const pubJwk = await exportPublicKeyJwk(receiverPair.publicKey);
+      const identity = localIdentityRef.current;
+      const signature = identity
+        ? await signDeviceChallenge(identity.ecdsaPrivateKey, JSON.stringify(pubJwk)).catch(() => undefined)
+        : undefined;
+      const credentials = relayCredentials(session);
+      await withRelayRetry(
+        () =>
+          relayAccept(credentials, pubJwk, resumeOffsets, {
+            deviceId: identity?.deviceId,
+            deviceName: identity?.deviceName,
+            ecdsaPublicKey: identity?.ecdsaPublicKeyJwk,
+            signature
+          }),
+        {
+          isCancelled: () => userCancelledRef.current,
+          onRetry: () => setPeerStatus('Reconnecting to relay...')
+        }
+      );
+
+      // Relay wins: close direct paths so pieces are not processed twice.
+      if (connectionTimeoutRef.current) clearTimeout(connectionTimeoutRef.current);
+      stopPollRef.current?.();
+      stopPollRef.current = null;
+      for (const entry of Object.values(parallelPcsRef.current)) {
+        try { entry.channel.close(); } catch {}
+        try { entry.pc.close(); } catch {}
+      }
+      parallelPcsRef.current = {};
+      try { channelRef.current?.close(); } catch {}
+      try { controlChannelRef.current?.close(); } catch {}
+      try { pcRef.current?.close(); } catch {}
+      channelRef.current = null;
+      controlChannelRef.current = null;
+      pcRef.current = null;
+      setIceRoute('server-relay');
+      setActiveStreams(1);
+      updateState('transferring');
+      setPeerStatus('Relay fallback · connected — receiving encrypted pieces');
+      await runRelayReceive(session);
+    } catch (cause) {
+      if (userCancelledRef.current || stateRef.current === 'completed') return;
+      relayStartedRef.current = false;
+      failIncomingTransfer(
+        null,
+        null,
+        cause instanceof Error ? cause : new Error('Relay transfer failed.')
+      );
+    }
+  }
+
+  async function processRelayEvent(event: RelayEvent) {
+    if (event.kind === 'file-start') {
+      const meta = incomingRef.current.find((file) => file.id === event.file.id);
+      if (!meta) throw new Error('Sender started a file that was not in the approved transfer list.');
+      setActiveFileName(meta.name);
+      if (completedFileIdsRef.current.has(meta.id)) return;
+      const existing = activeFilesMapRef.current[meta.id];
+      if (existing && event.startOffset <= existing.maxWrittenEnd) {
+        existing.endReceived = false;
+        existing.finalized = false;
+        return;
+      }
+      const storagePromise = prepareStorage(meta, event.startOffset > 0);
+      activeFilesMapRef.current[meta.id] = {
+        meta,
+        rawFileSize: event.rawFileSize,
+        isCompressed: event.isCompressed,
+        storagePromise,
+        chunks: [],
+        receivedDecompressedBytes: event.startOffset,
+        received: event.startOffset,
+        maxWrittenEnd: event.startOffset,
+        nextAck: event.startOffset + ACK_STEP,
+        lastCheckpointAt: event.startOffset,
+        endReceived: false,
+        expectedFinalSize: event.rawFileSize,
+        finalized: false
+      };
+      return;
+    }
+    if (event.kind === 'file-end') {
+      if (completedFileIdsRef.current.has(event.fileId)) return;
+      const context = activeFilesMapRef.current[event.fileId];
+      if (!context) {
+        // Zero-byte file may end without chunks; create its context now.
+        const meta = incomingRef.current.find((file) => file.id === event.fileId);
+        if (!meta) throw new Error('Sender finished a file that was not in the approved transfer list.');
+        activeFilesMapRef.current[meta.id] = {
+          meta,
+          rawFileSize: event.finalBytes,
+          isCompressed: meta.isCompressed,
+          storagePromise: prepareStorage(meta, false),
+          chunks: [],
+          receivedDecompressedBytes: 0,
+          received: 0,
+          maxWrittenEnd: 0,
+          nextAck: ACK_STEP,
+          lastCheckpointAt: 0,
+          endReceived: true,
+          expectedFinalSize: event.finalBytes,
+          expectedSha256: event.sha256,
+          finalized: false
+        };
+        await writeChainRef.current;
+        await maybeFinalizeFile(null, activeFilesMapRef.current[meta.id]);
+        return;
+      }
+      context.endReceived = true;
+      context.expectedFinalSize = event.finalBytes;
+      if (event.sha256) context.expectedSha256 = event.sha256;
+      await writeChainRef.current;
+      await maybeFinalizeFile(null, context);
+      if (!completedFileIdsRef.current.has(event.fileId)) {
+        throw new Error(`File "${context.meta.name}" ended before all bytes arrived.`);
+      }
+      return;
+    }
+    if (event.kind === 'cancel') {
+      throw new Error('Sender cancelled the transfer.');
+    }
+  }
+
+  async function runRelayReceive(session: { code: string; token: string }) {
+    const credentials = relayCredentials(session);
+    const isCancelled = () => userCancelledRef.current;
+    let nextSeq = 0;
+    for (;;) {
+      if (isCancelled()) return;
+      const result = await withRelayRetry(
+        () => relayRequest(credentials, 'get', { afterSeq: nextSeq - 1 }, 30_000),
+        {
+          isCancelled,
+          onRetry: () => setPeerStatus('Network interrupted — reconnecting relay...')
+        }
+      );
+      const relay = result.relay as RelayState | null;
+      if (!relay) throw new Error('Transfer session expired during relay transfer.');
+      if (relay.status === 'cancelled') throw new Error('Sender cancelled the transfer.');
+      const items = result.items || [];
+      if (items.length === 0) {
+        await sleep(500);
+        continue;
+      }
+      let completed = false;
+      for (const entry of items) {
+        if (isCancelled()) return;
+        if (entry.seq < nextSeq) continue;
+        if (entry.seq > nextSeq) break;
+        if (entry.kind === 'chunk') {
+          await enqueueBinary(null, null, base64ToArrayBuffer(entry.data), true);
+        } else if (entry.kind === 'event') {
+          if (entry.event.kind === 'all-complete') {
+            await writeChainRef.current;
+            const missing = incomingRef.current.filter(
+              (file) => !completedFileIdsRef.current.has(file.id)
+            );
+            if (missing.length > 0) {
+              throw new Error(`Transfer ended before "${missing[0].name}" was fully received.`);
+            }
+            completed = true;
+          } else {
+            await processRelayEvent(entry.event);
+          }
+        }
+        nextSeq = entry.seq + 1;
+      }
+      // Acknowledge only after pieces are written; server deletes them.
+      await withRelayRetry(
+        () => relayRequest(credentials, 'ack', { ackedSeq: nextSeq - 1, complete: completed }, 30_000),
+        {
+          isCancelled,
+          onRetry: () => setPeerStatus('Network interrupted — reconnecting relay...')
+        }
+      );
+      if (completed) {
+        relayWatcherActiveRef.current = false;
+        recordTransferHistory('received', incomingRef.current, performance.now() - startedAtRef.current);
+        setTotalReceived(totalBytesRef.current);
+        setEta(0);
+        updateState('completed');
+        setPeerStatus('Transfer completed via encrypted relay fallback');
+        clearSessionSnapshot(STORAGE_KEY);
+        setToast({ id: Date.now().toString(), type: 'success', text: 'All files received and verified.' });
+        // Give the sender a moment to observe completion before purging.
+        const sessionKey = sessionIdRef.current || code;
+        setTimeout(() => {
+          void releaseTransferSession({
+            code: sessionKey,
+            receiverId: receiverIdRef.current,
+            resumeToken: resumeTokenRef.current,
+            purge: true
+          });
+        }, 3000);
+        return;
+      }
+      setPeerStatus('Relay fallback · connected — receiving encrypted pieces');
+    }
+  }
+
   function configureChannel(controlChannel: RTCDataChannel, dataChannel: RTCDataChannel) {
     let readySent = false;
     const sendReady = () => {
@@ -795,7 +1149,9 @@ export default function ReceiveFlow() {
         controlChannel.readyState !== 'open' ||
         dataChannel.readyState !== 'open'
       ) return;
+      if (relayStartedRef.current) return;
       readySent = true;
+      directConnectedRef.current = true;
       if (connectionTimeoutRef.current) clearTimeout(connectionTimeoutRef.current);
       if (stopPollRef.current) {
         stopPollRef.current();
@@ -812,7 +1168,13 @@ export default function ReceiveFlow() {
     dataChannel.onopen = sendReady;
 
     const handleClose = () => {
-      if (stateRef.current !== 'completed' && !cancelledRef.current) {
+      if (stateRef.current === 'completed' || userCancelledRef.current || relayStartedRef.current) return;
+      if (readSettings().allowRelayFallback && (stateRef.current === 'transferring' || stateRef.current === 'connecting' || stateRef.current === 'waiting-for-sender-approval')) {
+        setPeerStatus('Network changed — switching to encrypted relay fallback...');
+        if (!relayDeadlineRef.current) relayDeadlineRef.current = Date.now() + 60_000;
+        return;
+      }
+      if (!cancelledRef.current) {
         failIncomingTransfer(controlChannel, dataChannel, new Error('Transfer connection closed before all files were saved.'));
       }
     };
@@ -820,7 +1182,13 @@ export default function ReceiveFlow() {
     dataChannel.onclose = handleClose;
 
     const handleError = () => {
-      if (stateRef.current !== 'completed' && !cancelledRef.current) {
+      if (stateRef.current === 'completed' || userCancelledRef.current || relayStartedRef.current) return;
+      if (readSettings().allowRelayFallback && (stateRef.current === 'transferring' || stateRef.current === 'connecting')) {
+        setPeerStatus('Network changed — switching to encrypted relay fallback...');
+        if (!relayDeadlineRef.current) relayDeadlineRef.current = Date.now() + 60_000;
+        return;
+      }
+      if (!cancelledRef.current) {
         failIncomingTransfer(controlChannel, dataChannel, new Error('The peer-to-peer data channel reported an error.'));
       }
     };
@@ -833,7 +1201,7 @@ export default function ReceiveFlow() {
       }
     };
     dataChannel.onmessage = (event) => {
-      if (event.data instanceof ArrayBuffer) enqueueBinary(controlChannel, dataChannel, event.data);
+      if (event.data instanceof ArrayBuffer) void enqueueBinary(controlChannel, dataChannel, event.data).catch(() => undefined);
     };
   }
 
@@ -857,6 +1225,8 @@ export default function ReceiveFlow() {
         ecdsaPublicKey?: JsonWebKey;
         signature?: string;
       };
+
+      if (relayStartedRef.current && (message.kind === 'ecdh-init' || message.kind === 'manifest' || message.kind === 'transfer-approved')) return;
 
       if (message.kind === 'ecdh-init' && message.publicKey) {
         const senderPub = await importEcdhPublicKey(message.publicKey);
@@ -1101,11 +1471,12 @@ export default function ReceiveFlow() {
     return null;
   }
 
-  async function maybeFinalizeFile(controlChannel: RTCDataChannel, context: ActiveFile) {
+  async function maybeFinalizeFile(controlChannel: RTCDataChannel | null, context: ActiveFile) {
     if (context.finalized || !context.endReceived) return;
     if (context.receivedDecompressedBytes < context.expectedFinalSize) return;
 
     context.finalized = true;
+    completedFileIdsRef.current.add(context.meta.id);
     delete activeFilesMapRef.current[context.meta.id];
 
     const storage = await context.storagePromise;
@@ -1156,7 +1527,7 @@ export default function ReceiveFlow() {
       }
     }
 
-    if (controlChannel.readyState === 'open') {
+    if (controlChannel && controlChannel.readyState === 'open') {
       if (
         !sendControl(controlChannel, { kind: 'chunk-ack', fileId: context.meta.id, receivedBytes: context.received }) ||
         !sendControl(controlChannel, { kind: 'file-saved', fileId: context.meta.id })
@@ -1166,15 +1537,23 @@ export default function ReceiveFlow() {
     }
   }
 
-  function enqueueBinary(controlChannel: RTCDataChannel, dataChannel: RTCDataChannel, buffer: ArrayBuffer) {
-    if (stateRef.current !== 'transferring') return;
+  function enqueueBinary(
+    controlChannel: RTCDataChannel | null,
+    dataChannel: RTCDataChannel | null,
+    buffer: ArrayBuffer,
+    viaRelay = false
+  ): Promise<void> {
+    if (stateRef.current !== 'transferring') return Promise.resolve();
 
-    writeChainRef.current = writeChainRef.current.then(async () => {
+    const task = writeChainRef.current.then(async () => {
       let fileIndex = 0;
       let rawOffset: number | undefined;
       let rawBuffer = buffer;
 
-      if (isChunkFrame(buffer) && workerBridgeRef.current) {
+      if (!isChunkFrame(buffer) || !workerBridgeRef.current) {
+        throw new Error('Received unencrypted or unframed transfer data; refusing it.');
+      }
+      {
         const unpacked = await workerBridgeRef.current.unpackChunk(buffer);
         fileIndex = unpacked.fileIndex;
         rawOffset = unpacked.rawOffset;
@@ -1187,15 +1566,27 @@ export default function ReceiveFlow() {
       if (!context) return;
 
       const writePos = rawOffset ?? context.receivedDecompressedBytes;
-      context.received += rawBuffer.byteLength;
-      context.receivedDecompressedBytes += rawBuffer.byteLength;
-      context.maxWrittenEnd = Math.max(context.maxWrittenEnd, writePos + rawBuffer.byteLength);
+      const writeEnd = writePos + rawBuffer.byteLength;
+      if (viaRelay || relayStartedRef.current) {
+        // Relay pieces are ordered and may overlap already-written bytes
+        // after a resume; count only newly covered bytes.
+        const previousEnd = context.maxWrittenEnd;
+        context.maxWrittenEnd = Math.max(context.maxWrittenEnd, writeEnd);
+        const newlyCovered = Math.max(0, context.maxWrittenEnd - previousEnd);
+        context.received = context.maxWrittenEnd;
+        context.receivedDecompressedBytes = context.maxWrittenEnd;
+        totalReceivedRef.current += newlyCovered;
+      } else {
+        context.received += rawBuffer.byteLength;
+        context.receivedDecompressedBytes += rawBuffer.byteLength;
+        context.maxWrittenEnd = Math.max(context.maxWrittenEnd, writeEnd);
+        totalReceivedRef.current += rawBuffer.byteLength;
+      }
 
-      if (!context.meta.isStreamedZip && context.receivedDecompressedBytes > context.rawFileSize) {
+      if (!context.meta.isStreamedZip && context.maxWrittenEnd > context.rawFileSize) {
         throw new Error(`Received more data than expected for "${context.meta.name}".`);
       }
 
-      totalReceivedRef.current += rawBuffer.byteLength;
       const storage = await context.storagePromise;
       if (storage) {
         if (typeof storage.writer.seek === 'function') {
@@ -1220,11 +1611,21 @@ export default function ReceiveFlow() {
             updatedAt: Date.now()
           });
         }
+      } else if (viaRelay) {
+        // In-memory fallback: place by offset so overlaps do not duplicate.
+        const existing = context.chunks.length === 1 ? new Uint8Array(context.chunks[0]) : new Uint8Array(0);
+        const merged = new Uint8Array(Math.max(existing.byteLength, writeEnd));
+        merged.set(existing);
+        merged.set(new Uint8Array(rawBuffer), writePos);
+        context.chunks = [merged.buffer];
       } else {
         context.chunks.push(rawBuffer);
       }
 
-      if (context.received >= context.nextAck || context.received === context.meta.size) {
+      if (
+        controlChannel &&
+        (context.received >= context.nextAck || context.received === context.meta.size)
+      ) {
         context.nextAck = context.received + ACK_STEP;
         if (!sendControl(controlChannel, { kind: 'chunk-ack', fileId: context.meta.id, receivedBytes: context.received })) {
           throw new Error('The connection closed before received data could be acknowledged.');
@@ -1238,30 +1639,58 @@ export default function ReceiveFlow() {
         const elapsedSeconds = Math.max((now - startedAtRef.current) / 1000, 0.001);
         const currentSpeed = totalReceivedRef.current / elapsedSeconds;
         const remainingBytes = Math.max(0, totalBytesRef.current - totalReceivedRef.current);
-        setTotalReceived(totalReceivedRef.current);
+        setTotalReceived(Math.min(totalReceivedRef.current, totalBytesRef.current || totalReceivedRef.current));
         setSpeed(currentSpeed);
         setEta(currentSpeed > 0 ? remainingBytes / currentSpeed : 0);
         lastUiRef.current = now;
       }
-    }).catch((cause) => {
-      failIncomingTransfer(controlChannel, dataChannel, cause instanceof Error ? cause : new Error('Could not save received data.'));
     });
+    writeChainRef.current = task.catch((cause) => {
+      failIncomingTransfer(controlChannel, dataChannel, cause instanceof Error ? cause : new Error('Could not save received data.'));
+      throw cause;
+    });
+    return writeChainRef.current;
   }
 
-  function failIncomingTransfer(controlChannel: RTCDataChannel, dataChannel: RTCDataChannel, cause: Error) {
-    if (cancelledRef.current || stateRef.current === 'failed') return;
-    sendControl(controlChannel, { kind: 'error', message: cause.message });
-    sendControl(controlChannel, { kind: 'cancel' });
+  function failIncomingTransfer(controlChannel: RTCDataChannel | null, dataChannel: RTCDataChannel | null, cause: Error) {
+    if (userCancelledRef.current || stateRef.current === 'failed' || stateRef.current === 'completed') return;
+    if (controlChannel) {
+      sendControl(controlChannel, { kind: 'error', message: cause.message });
+      sendControl(controlChannel, { kind: 'cancel' });
+    }
+    if (relayStartedRef.current) {
+      const sessionKey = sessionIdRef.current || code;
+      if (sessionKey && resumeTokenRef.current) {
+        void relayRequest(
+          { code: sessionKey, role: 'receiver', token: resumeTokenRef.current },
+          'cancel'
+        ).catch(() => undefined);
+      }
+      relayStartedRef.current = false;
+    }
+    relayWatcherActiveRef.current = false;
     cleanupConnection(false);
     setState('failed');
     setError(cause.message);
     setErrorReasons([
       'Check that the receiving device has enough free storage',
-      'Keep both devices awake and connected, then re-enter the code to resume from your OPFS checkpoint'
+      'Keep both devices awake and connected, then re-enter the code to resume'
     ]);
   }
 
   function cancelTransfer() {
+    userCancelledRef.current = true;
+    relayWatcherActiveRef.current = false;
+    if (relayStartedRef.current) {
+      const sessionKey = sessionIdRef.current || code;
+      if (sessionKey && resumeTokenRef.current) {
+        void relayRequest(
+          { code: sessionKey, role: 'receiver', token: resumeTokenRef.current },
+          'cancel'
+        ).catch(() => undefined);
+      }
+      relayStartedRef.current = false;
+    }
     try {
       if (controlChannelRef.current?.readyState === 'open') {
         sendControl(controlChannelRef.current, { kind: 'cancel' });
@@ -1286,6 +1715,9 @@ export default function ReceiveFlow() {
   }
 
   function resetToStart() {
+    userCancelledRef.current = true;
+    relayWatcherActiveRef.current = false;
+    relayStartedRef.current = false;
     cleanupConnection(true);
     setCode('');
     sessionIdRef.current = '';
@@ -1314,7 +1746,7 @@ export default function ReceiveFlow() {
             <span>Back</span>
           </Link>
           <h1>Receive Files &amp; Text</h1>
-          <p className="subtitle">Enter the 6-digit code or open a zero-knowledge receiver link to stream encrypted files directly.</p>
+          <p className="subtitle">Enter the 6-digit code or open a receiver link to receive encrypted files — direct when possible, relay fallback across networks.</p>
           <Link href="/send" className="button buttonGhost buttonSmall transferModeSwitch">
             Send instead
           </Link>
@@ -1417,7 +1849,7 @@ export default function ReceiveFlow() {
               <IconCheck width={28} height={28} />
             </div>
             <h3>Files Received &amp; Verified</h3>
-            <p>All chunks passed SHA-256 integrity checks and AES-256-GCM decryption.</p>
+            <p>{iceRoute === 'server-relay' ? 'All files arrived through the encrypted relay fallback and passed integrity checks and AES-256-GCM decryption.' : 'All chunks passed SHA-256 integrity checks and AES-256-GCM decryption.'}</p>
 
             {remotePeerDevice && !pairSaved && (
               <div className="pairPromptRow">

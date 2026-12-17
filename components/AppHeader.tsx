@@ -133,7 +133,6 @@ export default function AppHeader() {
           <nav className="headerNav desktopNav" aria-label="Primary navigation">
             <Link href="/send" aria-current={pathname === '/send' ? 'page' : undefined}>Send</Link>
             <Link href="/receive" aria-current={pathname === '/receive' ? 'page' : undefined}>Receive</Link>
-            <Link href="/offline" aria-current={pathname === '/offline' ? 'page' : undefined}>Hotspot</Link>
             <Link href="/history" aria-current={pathname === '/history' ? 'page' : undefined}>History</Link>
             <Link href="/settings" aria-current={pathname === '/settings' ? 'page' : undefined}>Settings</Link>
             <button type="button" className="navHelpBtn" onClick={openTutorial}>
@@ -199,7 +198,6 @@ export default function AppHeader() {
             <nav className="mobileNavList">
               <Link href="/send" onClick={closeMenu}>Send files</Link>
               <Link href="/receive" onClick={closeMenu}>Receive files</Link>
-              <Link href="/offline" onClick={closeMenu}>Offline Hotspot</Link>
               <Link href="/history" onClick={closeMenu}>Transfer history</Link>
               <Link href="/settings" onClick={closeMenu}>Settings</Link>
               <button type="button" className="mobileHelpBtn" onClick={openTutorial}>
@@ -255,7 +253,7 @@ export default function AppHeader() {
       </nav>
 
       <TutorialModal
-        isOpen={tutorialOpen}
+        isOpen={tutorialOpen || undefined}
         onClose={() => setTutorialOpen(false)}
         autoOpenOnLanding={isLandingPage}
       />

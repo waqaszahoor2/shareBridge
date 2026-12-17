@@ -1,15 +1,20 @@
-import { noStoreJson } from '@/lib/server/security';
-import { hasRedis } from '@/lib/server/store';
+import { noStoreJson, turnConfigDiagnostics } from '@/lib/server/security';
+import { hasRedis, pingStore } from '@/lib/server/store';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
 export async function GET() {
-  const isRedisConnected = hasRedis();
+  const configured = hasRedis();
+  const reachable = configured ? await pingStore() : false;
   return noStoreJson({
-    status: 'ok',
-    redis: isRedisConnected ? 'connected' : 'fallback',
+    status: reachable ? 'ok' : 'degraded',
+    redis: !configured ? 'not-configured' : reachable ? 'connected' : 'unreachable',
     service: 'Share Bridge',
-    sessionStore: isRedisConnected ? 'redis' : 'fallback'
+    sessionStore: !configured ? 'not-configured' : reachable ? 'redis' : 'unreachable',
+    // Names only, never values: shows exactly which TURN env vars this
+    // deployment can see, so misnamed/Preview-only config is diagnosable.
+    turn: turnConfigDiagnostics(),
+    relayFallback: 'available'
   });
 }

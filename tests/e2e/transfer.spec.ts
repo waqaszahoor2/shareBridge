@@ -101,8 +101,7 @@ test('landing UI, Deep Slate/Cobalt tokens, relay toggle, and zero CSP violation
   await page.locator('#allowRelayToggle').check();
   await expect(page.locator('#allowRelayToggle')).toBeChecked();
 
-  await page.goto('/offline');
-  await expect(page.getByRole('heading', { name: /Offline Hotspot Transfer/i })).toBeVisible();
+  await expect(page.getByRole('link', { name: /hotspot/i })).toHaveCount(0);
 
   await assertZeroCspViolations(page, diag);
   await context.close();
@@ -122,9 +121,9 @@ test('two isolated contexts transfer text and binary file end-to-end under CDP t
     await senderPage.getByRole('button', { name: /Generate Transfer Code/i }).click();
 
     const deepLinkInput = senderPage.getByLabel('One-click receiver deep-link');
-    await expect(deepLinkInput).toHaveValue(/\/receive\?code=/);
+    await expect(deepLinkInput).toHaveValue(/\/receive#secret=/);
     const deepLink = await deepLinkInput.inputValue();
-    expect(deepLink).toContain('http://127.0.0.1:3000/receive?code=');
+    expect(deepLink).toContain('http://127.0.0.1:3000/receive#secret=');
 
     await receiverPage.goto(deepLink);
     await expect(senderPage.getByRole('button', { name: /Approve & Send Files/i })).toBeVisible();

@@ -60,7 +60,7 @@ export default function ThemeSettings() {
     saveSettings({ allowRelayFallback: nextValue, deviceName });
     setNotice(
       nextValue
-        ? 'Relay fallback enabled. Encrypted TURN relays will assist when symmetric NAT blocks direct P2P.'
+        ? 'Relay fallback enabled. A TURN relay or the encrypted server relay will assist when networks block direct P2P.'
         : 'Relay fallback disabled. Connections will strictly attempt direct LAN/P2P paths only.'
     );
   }
@@ -88,7 +88,7 @@ export default function ThemeSettings() {
     <main className="shell utilityPage">
       <header className="utilityHeader">
         <h1>Settings</h1>
-        <p>Configure WebRTC relay policy, paired device identity, and interface appearance.</p>
+        <p>Configure relay fallback policy, paired device identity, and interface appearance.</p>
       </header>
 
       {notice && <p className="utilityNotice" role="status">{notice}</p>}
@@ -100,7 +100,7 @@ export default function ThemeSettings() {
           </span>
           <div>
             <h2>Network &amp; Relay Fallback</h2>
-            <p>Control whether WebRTC may fall back to an encrypted TURN relay when direct P2P is blocked.</p>
+            <p>Control whether transfers may fall back to an encrypted relay when direct P2P is blocked.</p>
           </div>
         </div>
 
@@ -109,8 +109,8 @@ export default function ThemeSettings() {
             <strong>Allow Relay Fallback</strong>
             <small>
               {allowRelayFallback
-                ? 'Enabled (Recommended). Direct LAN/P2P is always tried first; encrypted TURN relay is used only if direct hole-punching fails.'
-                : 'Disabled. TURN relay candidates are blocked. Symmetric NAT or strict firewalls may prevent connection.'}
+                ? 'Enabled (Recommended). Direct LAN/P2P is always tried first; an encrypted relay is used only if a direct connection cannot be established.'
+                : 'Disabled. All relay paths are blocked. Different networks or strict firewalls may prevent connection.'}
             </small>
           </div>
           <input
@@ -125,7 +125,7 @@ export default function ThemeSettings() {
 
         {!allowRelayFallback && (
           <div className="relayWarningBanner" role="note">
-            <strong>Direct-only mode active:</strong> If the remote peer is behind a symmetric NAT or strict firewall, transfer setup will fail with a NAT traversal warning instead of falling back to TURN.
+            <strong>Direct-only mode active:</strong> If the remote peer is behind a symmetric NAT or strict firewall, transfer setup will fail instead of falling back to an encrypted relay.
           </div>
         )}
       </section>

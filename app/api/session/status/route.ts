@@ -1,69 +1,53 @@
-import { enforceRateLimit, isSameOrigin, noStoreJson, normalizeSessionKey, safeSecretEquals, SESSION_TTL_SECONDS } from '@/lib/server/security';
+import {
+  enforceRateLimit,
+  isSameOrigin,
+  noStoreJson,
+  normalizeSessionKey,
+  safeSecretEquals,
+  SESSION_TTL_SECONDS
+} from '@/lib/server/security';
 import { del, get, hasRedis, put } from '@/lib/server/store';
+import { extendSessionTtl, receiverKey, sessionKey } from '@/lib/server/sessionKeys';
 import type { PeerRole } from '@/lib/types';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
-export async function GET(request: Request) {
-  try {
-    const { searchParams } = new URL(request.url);
-    const code = normalizeSessionKey(searchParams.get('code'));
-    const role = searchParams.get('role') === 'sender' || searchParams.get('role') === 'receiver' ? (searchParams.get('role') as PeerRole) : null;
-    const token = searchParams.get('token') || '';
+type StoredSession = {
+  status?: string;
+  shortCode?: string;
+  ownerHash?: string;
+  receiverId?: string;
+  receiverTokenHash?: string;
+  files?: unknown[];
+  createdAt?: number;
+  expiresAt?: string;
+  updatedAt?: number;
+};
 
-    if (!code || !token || !role) {
-      return noStoreJson({ success: false, error: 'Missing required parameters' }, { status: 400 });
-    }
+const APPROVED_STATUSES = ['approved', 'signaling', 'connected', 'transferring'];
+/** Statuses either participant may report via action:'update'. */
+const UPDATE_STATUSES = ['signaling', 'connected', 'transferring', 'completed'];
 
-    const rawSession = await get(`pb:session:${code}`);
-    if (!rawSession) {
-      return noStoreJson({ success: false, error: 'Session not found', code: 'SESSION_NOT_FOUND' }, { status: 404 });
-    }
-
-    let session: any;
-    try {
-      session = JSON.parse(rawSession);
-    } catch {
-      return noStoreJson({ success: false, error: 'Corrupt session data' }, { status: 500 });
-    }
-
-    let authenticated = false;
-    if (role === 'sender') {
-      authenticated = Boolean(session.ownerHash && safeSecretEquals(token, session.ownerHash));
-    } else {
-      authenticated = Boolean(session.receiverTokenHash && safeSecretEquals(token, session.receiverTokenHash));
-      if (!authenticated) {
-        const claimRaw = await get(`pb:receiver:${code}`);
-        if (claimRaw) {
-          try {
-            const claim = JSON.parse(claimRaw);
-            if (claim.tokenHash && safeSecretEquals(token, claim.tokenHash)) {
-              authenticated = true;
-            }
-          } catch {}
-        }
-      }
-    }
-
-    if (!authenticated) {
-      return noStoreJson({ success: false, error: 'Unauthorized token' }, { status: 401 });
-    }
-
-    return noStoreJson({
-      success: true,
-      code,
-      status: session.status || 'created',
-      receiverId: session.receiverId,
-      files: session.files || [],
-      createdAt: session.createdAt,
-      expiresAt: session.expiresAt
-    });
-  } catch (err) {
-    console.error('Session GET status error:', err instanceof Error ? err.message : err);
-    return noStoreJson({ success: false, error: 'Internal server error' }, { status: 500 });
+async function authenticate(
+  code: string,
+  role: PeerRole,
+  token: string,
+  session: StoredSession
+): Promise<boolean> {
+  if (role === 'sender') {
+    return Boolean(session.ownerHash && safeSecretEquals(token, session.ownerHash));
   }
+  if (session.receiverTokenHash && safeSecretEquals(token, session.receiverTokenHash)) return true;
+  const claimRaw = await get(receiverKey(code));
+  if (claimRaw) {
+    try {
+      const claim = JSON.parse(claimRaw) as { tokenHash?: string };
+      if (claim.tokenHash && safeSecretEquals(token, claim.tokenHash)) return true;
+    } catch {}
+  }
+  return false;
 }
 
 export async function POST(request: Request) {
@@ -71,24 +55,18 @@ export async function POST(request: Request) {
     if (!isSameOrigin(request)) {
       return noStoreJson({ success: false, error: 'Invalid origin' }, { status: 403 });
     }
-
     if (!hasRedis()) {
       return noStoreJson(
         {
           success: false,
           error: 'Shared session storage is not configured.',
           code: 'MISSING_SESSION_STORE',
-          reasons: [
-            'Add UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN to your deployment',
-            'or connect a Vercel KV / Upstash Redis store before testing cross-browser transfer',
-            'Browser-to-browser transfer requires a shared server-side session store'
-          ]
+          reasons: ['Add UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN to your deployment']
         },
         { status: 503 }
       );
     }
-
-    if (!(await enforceRateLimit(request, 'session-status', 120))) {
+    if (!(await enforceRateLimit(request, 'session-status', 300))) {
       return noStoreJson({ success: false, error: 'Rate limit exceeded' }, { status: 429 });
     }
 
@@ -100,7 +78,11 @@ export async function POST(request: Request) {
       status?: string;
     };
     try {
-      body = await request.json();
+      const raw = await request.text();
+      if (raw.length > 8_192) {
+        return noStoreJson({ success: false, error: 'Payload too large' }, { status: 413 });
+      }
+      body = JSON.parse(raw) as typeof body;
     } catch {
       return noStoreJson({ success: false, error: 'Invalid JSON' }, { status: 400 });
     }
@@ -109,52 +91,38 @@ export async function POST(request: Request) {
     const role = body.role === 'sender' || body.role === 'receiver' ? body.role : null;
     const token = typeof body.token === 'string' ? body.token : '';
     const action = body.action || 'get';
-
     if (!code || !token || !role) {
       return noStoreJson({ success: false, error: 'Missing required parameters' }, { status: 400 });
     }
 
-    const rawSession = await get(`pb:session:${code}`);
+    const rawSession = await get(sessionKey(code));
     if (!rawSession) {
       return noStoreJson({ success: false, error: 'Session not found', code: 'SESSION_NOT_FOUND' }, { status: 404 });
     }
-
-    let session: any;
+    let session: StoredSession;
     try {
-      session = JSON.parse(rawSession);
+      session = JSON.parse(rawSession) as StoredSession;
     } catch {
       return noStoreJson({ success: false, error: 'Corrupt session data' }, { status: 500 });
     }
-
-    let authenticated = false;
-    if (role === 'sender') {
-      authenticated = Boolean(session.ownerHash && safeSecretEquals(token, session.ownerHash));
-    } else {
-      authenticated = Boolean(session.receiverTokenHash && safeSecretEquals(token, session.receiverTokenHash));
-      if (!authenticated) {
-        const claimRaw = await get(`pb:receiver:${code}`);
-        if (claimRaw) {
-          try {
-            const claim = JSON.parse(claimRaw);
-            if (claim.tokenHash && safeSecretEquals(token, claim.tokenHash)) {
-              authenticated = true;
-            }
-          } catch {}
-        }
-      }
-    }
-
-    if (!authenticated) {
+    if (!(await authenticate(code, role, token, session))) {
       return noStoreJson({ success: false, error: 'Unauthorized token' }, { status: 401 });
     }
 
     if (action === 'get') {
+      // Status polling doubles as the session heartbeat: it keeps the
+      // session, short-code mapping, claim and signaling keys alive together
+      // while either device is present, instead of each expiring separately.
+      await extendSessionTtl(code, session);
+      const approved = APPROVED_STATUSES.includes(session.status || '');
       return noStoreJson({
         success: true,
         code,
         status: session.status || 'created',
         receiverId: session.receiverId,
-        files: session.files || [],
+        // File metadata is only disclosed to the sender, or to the receiver
+        // after approval.
+        files: role === 'sender' || approved ? session.files || [] : [],
         createdAt: session.createdAt,
         expiresAt: session.expiresAt
       });
@@ -164,30 +132,50 @@ export async function POST(request: Request) {
       if (role !== 'sender') {
         return noStoreJson({ success: false, error: 'Only sender can approve transfer' }, { status: 403 });
       }
-
+      if (session.status !== 'pending_approval' || !session.receiverId) {
+        return noStoreJson(
+          { success: false, error: 'No receiver is waiting for approval.', code: 'NOT_PENDING' },
+          { status: 409 }
+        );
+      }
       session.status = 'approved';
       session.updatedAt = Date.now();
-      await put(`pb:session:${code}`, JSON.stringify(session), SESSION_TTL_SECONDS);
+      await put(sessionKey(code), JSON.stringify(session), SESSION_TTL_SECONDS);
+      await extendSessionTtl(code, session);
       return noStoreJson({ success: true, status: 'approved' });
     }
 
     if (action === 'decline') {
+      if (role !== 'sender') {
+        return noStoreJson({ success: false, error: 'Only sender can decline transfer' }, { status: 403 });
+      }
+      // Status stays 'declined' so the waiting receiver's next poll learns
+      // of it, and the claim is cleared so a different receiver can still
+      // join the same code afterwards (join resets it to pending_approval
+      // and overwrites the receiver fields, revoking the old token).
       session.status = 'declined';
       session.updatedAt = Date.now();
-      await put(`pb:session:${code}`, JSON.stringify(session), SESSION_TTL_SECONDS);
-      await del(`pb:receiver:${code}`);
+      await put(sessionKey(code), JSON.stringify(session), SESSION_TTL_SECONDS);
+      await del(receiverKey(code));
+      await extendSessionTtl(code, session);
       return noStoreJson({ success: true, status: 'declined' });
     }
 
     if (action === 'update') {
       const newStatus = body.status;
-      const validStatuses = ['created', 'pending_approval', 'approved', 'signaling', 'connected', 'transferring', 'completed', 'declined', 'expired'];
-      if (!newStatus || !validStatuses.includes(newStatus)) {
+      if (!newStatus || !UPDATE_STATUSES.includes(newStatus)) {
         return noStoreJson({ success: false, error: 'Invalid target status' }, { status: 400 });
+      }
+      if (!APPROVED_STATUSES.includes(session.status || '') && session.status !== 'completed') {
+        return noStoreJson(
+          { success: false, error: 'Transfer has not been approved yet.', code: 'NOT_APPROVED' },
+          { status: 409 }
+        );
       }
       session.status = newStatus;
       session.updatedAt = Date.now();
-      await put(`pb:session:${code}`, JSON.stringify(session), SESSION_TTL_SECONDS);
+      await put(sessionKey(code), JSON.stringify(session), SESSION_TTL_SECONDS);
+      await extendSessionTtl(code, session);
       return noStoreJson({ success: true, status: newStatus });
     }
 

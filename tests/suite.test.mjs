@@ -636,52 +636,46 @@ test('calculateAdaptiveChunkSize adapts 16KB / 64KB / 128KB based on RTT', async
   assert.equal(isCompressibleFile('archive.zip'), false);
 });
 
-// Test 39: fflate SDP Compression & Stripping (Production Module)
-test('offlinePairing strips redundant SDP and round-trips fflate compressed offer', async () => {
-  const {
-    createOfflinePairingCode,
-    stripSdpForOffline,
-    encodeOfflineDescription,
-    decodeOfflineDescription
-  } = await import('../lib/webrtc/offlinePairing.ts');
+// Test 39: Relay fallback protocol validation and adaptive sizing
+test('relay protocol validates manifest, events, offsets, window and adapts chunk size', async () => {
+  const relay = await import('../lib/relay/protocol.ts');
+  const manifest = relay.validateFileManifest([
+    { id: 'a', name: 'empty.txt', size: 0, rawFileSize: 0, type: 'text/plain' },
+    { id: 'b', name: 'data.bin', size: 1000, rawFileSize: 1000, type: 'application/octet-stream' }
+  ]);
+  assert.equal(manifest.length, 2);
+  assert.equal(manifest[0].size, 0);
+  assert.equal(relay.validateFileManifest([{ id: 'a', name: 'x', size: -1 }]), null);
+  assert.equal(relay.validateFileManifest([
+    { id: 'a', name: 'x', size: 1 }, { id: 'a', name: 'y', size: 1 }
+  ]), null);
+  assert.equal(relay.validateFileManifest([]), null);
 
-  const rawSdp = [
-    'v=0',
-    'o=- 12345 2 IN IP4 127.0.0.1',
-    's=-',
-    't=0 0',
-    'a=extmap-allow-mixed',
-    'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
-    'c=IN IP4 0.0.0.0',
-    'a=ice-ufrag:ufrag123',
-    'a=ice-pwd:password1234567890',
-    'a=fingerprint:sha-256 AA:BB:CC:DD',
-    'a=setup:actpass',
-    'a=mid:0',
-    'a=sctp-port:5000',
-    'a=max-message-size:262144',
-    'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
-    'a=rtcp-fb:96 goog-remb'
-  ].join('\r\n');
+  assert.equal(relay.isValidEcdhPublicKeyJwk({ kty: 'EC', crv: 'P-256', x: 'a'.repeat(43), y: 'b'.repeat(43) }), true);
+  assert.equal(relay.isValidEcdhPublicKeyJwk({ kty: 'RSA', crv: 'P-256', x: 'a'.repeat(43), y: 'b'.repeat(43) }), false);
 
-  const stripped = stripSdpForOffline(rawSdp);
-  assert.ok(!stripped.includes('extmap-allow-mixed'));
-  assert.ok(!stripped.includes('rtcp-fb'));
-  assert.ok(stripped.includes('a=ice-ufrag:ufrag123'));
-  assert.ok(stripped.includes('a=candidate:1 1 udp'));
+  const start = relay.validateRelayEvent(
+    { kind: 'file-start', file: manifest[1], rawFileSize: 1000, isCompressed: false, startOffset: 99999 },
+    manifest
+  );
+  assert.equal(start.startOffset, 1000);
+  assert.equal(relay.validateRelayEvent({ kind: 'file-end', fileId: 'nope', finalBytes: 1 }, manifest), null);
+  assert.equal(relay.validateRelayEvent({ kind: 'all-complete' }, manifest).kind, 'all-complete');
 
-  const code = createOfflinePairingCode();
-  assert.match(code, /^\d{6}$/);
+  assert.deepEqual(relay.validateResumeOffsets({ b: 5000, a: 10, nope: 5 }, manifest), { a: 0, b: 1000 });
+  assert.equal(relay.isValidRelayChunkData('aGVsbG8='), true);
+  assert.equal(relay.isValidRelayChunkData('not base64!!'), false);
+  assert.equal(relay.isValidRelayChunkData('A'.repeat(relay.RELAY_MAX_ITEM_BASE64_LENGTH + 4)), false);
 
-  const encoded = encodeOfflineDescription({ type: 'offer', sdp: rawSdp }, code);
-  assert.ok(encoded.startsWith(`PB1:${code}:`));
+  assert.equal(relay.relaySeqWithinWindow(0, -1), true);
+  assert.equal(relay.relaySeqWithinWindow(relay.RELAY_WINDOW - 1, -1), true);
+  assert.equal(relay.relaySeqWithinWindow(relay.RELAY_WINDOW, -1), false);
+  assert.equal(relay.relaySeqWithinWindow(3, 3), false);
 
-  const decoded = decodeOfflineDescription(encoded, code);
-  assert.equal(decoded.pairingCode, code);
-  assert.equal(decoded.description.type, 'offer');
-  assert.ok(decoded.description.sdp.includes('a=ice-ufrag:ufrag123'));
-
-  assert.throws(() => decodeOfflineDescription(encoded, '000000'), /does not match/);
+  assert.ok(relay.adaptRelayChunkSize(64 * 1024, 3000) < 64 * 1024);
+  assert.ok(relay.adaptRelayChunkSize(64 * 1024, 100) > 64 * 1024);
+  assert.equal(relay.adaptRelayChunkSize(relay.RELAY_MIN_CHUNK_BYTES, 99999), relay.RELAY_MIN_CHUNK_BYTES);
+  assert.equal(relay.adaptRelayChunkSize(relay.RELAY_MAX_CHUNK_BYTES, 1), relay.RELAY_MAX_CHUNK_BYTES);
 });
 
 // Test 40: Zero-Knowledge Discovery Hash, ECDH + AES-256-GCM, and Chunk Framing
@@ -699,6 +693,8 @@ test('zero-knowledge secret hashing, ECDH AES-256-GCM encryption, and frame pack
   assert.notEqual(hash1, secret);
 
   const deepLink = cryptoMod.buildReceiverDeepLink('https://sharebridge.my.id', secret);
+  assert.ok(deepLink.includes('/receive#secret='));
+  assert.ok(!deepLink.includes('?code='));
   const parsed = cryptoMod.parseJoinInput(deepLink);
   assert.equal(parsed.kind, 'secret');
   if (parsed.kind === 'secret') assert.equal(parsed.secret, secret);
@@ -880,4 +876,84 @@ test('IceCandidateQueue buffers candidates prior to setRemoteDescription and flu
   const { MULTI_PC_THRESHOLD_BYTES, isCompressibleFile } = await import('../lib/webrtc/chunkTransfer.ts');
   assert.equal(MULTI_PC_THRESHOLD_BYTES, 10 * 1024 * 1024);
   assert.equal(isCompressibleFile('installer.exe'), false);
+});
+
+// Test 45: AES-GCM frame IVs are random per frame (no nonce reuse on retry/resume)
+test('encryptFramePayload uses a fresh IV for identical plaintext, stream and seq', async () => {
+  const cryptoMod = await import('../lib/crypto/sessionCrypto.ts');
+  const alice = await cryptoMod.generateEcdhKeyPair();
+  const bob = await cryptoMod.generateEcdhKeyPair();
+  const key = await cryptoMod.deriveSessionAesKey(
+    alice.privateKey,
+    await cryptoMod.importEcdhPublicKey(await cryptoMod.exportPublicKeyJwk(bob.publicKey))
+  );
+  const raw = new TextEncoder().encode('same chunk retried after network change');
+  const first = await cryptoMod.encryptFramePayload(key, raw, 0, 7);
+  const second = await cryptoMod.encryptFramePayload(key, raw, 0, 7);
+  assert.notDeepEqual([...first], [...second]);
+  assert.equal(new TextDecoder().decode(await cryptoMod.decryptFramePayload(key, first)), 'same chunk retried after network change');
+  assert.equal(new TextDecoder().decode(await cryptoMod.decryptFramePayload(key, second)), 'same chunk retried after network change');
+});
+
+// Test 46: TURN env aliases + names-only diagnostics
+test('turn diagnostics accept aliases, reject placeholders, and report missing names only', async () => {
+  const source = (await readFile(new URL('../lib/server/security.ts', import.meta.url), 'utf8'))
+    .replace(/^import 'server-only';\r?\n/, '')
+    .replace("import { incrementWithTtl } from './store';", 'const incrementWithTtl = async () => 1;');
+  const javascript = ts.transpile(source, { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 });
+  const sec = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+  const names = ['TURN_SECRET','TURN_SHARED_SECRET','TURN_STATIC_AUTH_SECRET','COTURN_SECRET','TURN_URLS','TURN_URL','TURN_SERVER_URL','TURN_SERVERS','NEXT_PUBLIC_TURN_URL','NEXT_PUBLIC_TURN_URLS','TURN_USERNAME','TURN_USER','NEXT_PUBLIC_TURN_USERNAME','TURN_CREDENTIAL','TURN_PASSWORD','NEXT_PUBLIC_TURN_CREDENTIAL','NEXT_PUBLIC_TURN_PASSWORD'];
+  const saved = Object.fromEntries(names.map((n) => [n, process.env[n]]));
+  try {
+    for (const n of names) delete process.env[n];
+    let diag = sec.turnConfigDiagnostics();
+    assert.equal(diag.configured, false);
+    assert.ok(diag.missingNames.includes('TURN_URLS'));
+    assert.ok(diag.missingNames.includes('TURN_SECRET'));
+    assert.equal(sec.generateTurnCredentials().length, 0);
+
+    process.env.TURN_SHARED_SECRET = 'test-shared-secret-value';
+    process.env.TURN_URL = 'turn:turn.example.net:3478';
+    diag = sec.turnConfigDiagnostics();
+    assert.equal(diag.configured, false);
+
+    process.env.TURN_URL = 'turn:relay.provider.test:3478?transport=udp';
+    diag = sec.turnConfigDiagnostics();
+    assert.equal(diag.configured, true);
+    assert.equal(diag.mode, 'hmac');
+    assert.ok(diag.presentNames.includes('TURN_SHARED_SECRET'));
+    const creds = sec.generateTurnCredentials();
+    assert.equal(creds.length, 1);
+    assert.ok(creds[0].username.endsWith(':peerbridge'));
+    assert.ok(!JSON.stringify(diag).includes('test-shared-secret-value'));
+
+    delete process.env.TURN_SHARED_SECRET;
+    process.env.TURN_USERNAME = 'turnuser';
+    process.env.TURN_PASSWORD = 'turnpassword';
+    assert.equal(sec.turnConfigDiagnostics().configured, false);
+    process.env.TURN_USERNAME = 'real-user';
+    process.env.TURN_PASSWORD = 'real-pass';
+    diag = sec.turnConfigDiagnostics();
+    assert.equal(diag.configured, true);
+    assert.equal(diag.mode, 'static');
+  } finally {
+    for (const n of names) {
+      if (saved[n] === undefined) delete process.env[n];
+      else process.env[n] = saved[n];
+    }
+  }
+});
+
+// Test 47: hotspot feature removed structurally
+test('hotspot route, component and pairing module are gone with no nav references', async () => {
+  const { access } = await import('node:fs/promises');
+  for (const gone of ['../app/offline/page.tsx', '../components/OfflineTransferFlow.tsx', '../lib/webrtc/offlinePairing.ts']) {
+    await assert.rejects(access(new URL(gone, import.meta.url)));
+  }
+  for (const file of ['../app/page.tsx', '../components/AppHeader.tsx', '../components/LandingTransferCard.tsx', '../components/WorkflowSidebar.tsx', '../README.md']) {
+    const text = await readFile(new URL(file, import.meta.url), 'utf8');
+    assert.ok(!/hotspot|\/offline/i.test(text), `${file} still references hotspot/offline`);
+  }
+  const sw = await readFile(new URL('../public/sw.js', import.meta.url), 'utf8');
+  assert.ok(sw.includes('unregister'));
 });

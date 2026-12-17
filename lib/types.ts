@@ -22,7 +22,7 @@ export type FileMeta = {
   isStreamedZip?: boolean;
 };
 
-export type IceRouteType = 'lan' | 'direct' | 'relay' | 'unknown';
+export type IceRouteType = 'lan' | 'direct' | 'relay' | 'server-relay' | 'unknown';
 
 export type TransferState =
   | 'idle'

@@ -1,5 +1,6 @@
 import { createSecret, enforceRateLimit, hashSecret, isSameOrigin, noStoreJson, normalizeSessionKey, PROVISIONAL_CLAIM_TTL_SECONDS, safeSecretEquals, SESSION_TTL_SECONDS } from '@/lib/server/security';
 import { get, hasRedis, put, putIfAbsent } from '@/lib/server/store';
+import { extendSessionTtl } from '@/lib/server/sessionKeys';
 import type { FileMeta } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -43,7 +44,7 @@ export async function POST(request: Request) {
       );
     }
 
-    if (!(await enforceRateLimit(request, 'join', 30))) {
+    if (!(await enforceRateLimit(request, 'join', 15))) {
       return noStoreJson(
         {
           success: false,
@@ -58,6 +59,12 @@ export async function POST(request: Request) {
     let body: { code?: unknown; discoveryHash?: unknown; receiverId?: unknown; resumeToken?: unknown; token?: unknown };
     try {
       const raw = await request.text();
+      if (raw.length > 8_192) {
+        return noStoreJson(
+          { success: false, error: 'Request body is too large.', code: 'BODY_TOO_LARGE' },
+          { status: 413 }
+        );
+      }
       if (!raw) {
         return noStoreJson(
           {
@@ -144,12 +151,19 @@ export async function POST(request: Request) {
       status?: string;
       receiverId?: string;
       receiverTokenHash?: string;
-    } = {};
+    };
     try {
       sessionObj = JSON.parse(rawSession);
-    } catch {}
+    } catch {
+      // Proceeding with {} here used to overwrite the session and destroy
+      // the owner hash and file list.
+      return noStoreJson(
+        { success: false, error: 'Corrupt session data', code: 'CORRUPT_SESSION' },
+        { status: 500 }
+      );
+    }
 
-    if (sessionObj.status === 'completed' || sessionObj.status === 'declined' || sessionObj.status === 'expired') {
+    if (sessionObj.status === 'completed' || sessionObj.status === 'expired') {
       return noStoreJson(
         {
           success: false,
@@ -161,13 +175,17 @@ export async function POST(request: Request) {
       );
     }
 
-    const receiverIdParam = typeof body.receiverId === 'string' ? body.receiverId.trim() : '';
-    const resumeTokenParam =
+    const receiverIdParam =
+      typeof body.receiverId === 'string' ? body.receiverId.trim().slice(0, 80) : '';
+    const suppliedToken =
       typeof body.resumeToken === 'string'
         ? body.resumeToken.trim()
         : typeof body.token === 'string'
         ? body.token.trim()
         : '';
+    // A client-chosen short token would become the receiver credential and
+    // then fail signal auth's minimum length; only resume with real tokens.
+    const resumeTokenParam = suppliedToken.length >= 16 && suppliedToken.length <= 128 ? suppliedToken : '';
 
     const existingClaimRaw = await get(`pb:receiver:${code}`);
     let receiverId: string;
@@ -207,6 +225,17 @@ export async function POST(request: Request) {
         );
       }
     } else {
+      if (['approved', 'signaling', 'connected', 'transferring'].includes(sessionObj.status || '')) {
+        return noStoreJson(
+          {
+            success: false,
+            error: 'This transfer is already in progress with another receiver.',
+            code: 'CODE_ALREADY_CLAIMED',
+            reasons: ['Ask the sender to create a new code']
+          },
+          { status: 409 }
+        );
+      }
       receiverId = receiverIdParam || `rec_${createSecret().slice(0, 16)}`;
       receiverToken = resumeTokenParam || createSecret();
 
@@ -217,10 +246,13 @@ export async function POST(request: Request) {
         status: 'pending_approval'
       };
 
+      // Provisional claim: refreshed by the receiver's status polling
+      // heartbeat, so an abandoned/wrong receiver only locks the code for
+      // PROVISIONAL_CLAIM_TTL_SECONDS instead of the full session TTL.
       const claimed = await putIfAbsent(
         `pb:receiver:${code}`,
         JSON.stringify(claimData),
-        SESSION_TTL_SECONDS
+        PROVISIONAL_CLAIM_TTL_SECONDS
       );
 
       if (!claimed) {
@@ -244,6 +276,8 @@ export async function POST(request: Request) {
       await put(`pb:session:${code}`, JSON.stringify(sessionObj), SESSION_TTL_SECONDS);
     }
 
+    await extendSessionTtl(code, sessionObj);
+    const expiresAtMs = sessionObj.expiresAt ? Date.parse(sessionObj.expiresAt) : NaN;
     return noStoreJson({
       success: true,
       code: sessionObj.shortCode || sessionObj.code || code,
@@ -254,8 +288,12 @@ export async function POST(request: Request) {
       token: receiverToken,
       resumeToken: receiverToken,
       status: sessionObj.status || 'pending_approval',
-      expiresIn: SESSION_TTL_SECONDS,
-      files: sessionObj.files || []
+      expiresIn: Number.isFinite(expiresAtMs)
+        ? Math.max(0, Math.ceil((expiresAtMs - Date.now()) / 1000))
+        : SESSION_TTL_SECONDS,
+      // File names/sizes are not disclosed before sender approval; the
+      // approved manifest arrives over the encrypted channel / relay offer.
+      files: []
     });
   } catch (err) {
     console.error('Transfer join failed unexpectedly:', err instanceof Error ? err.message : err);

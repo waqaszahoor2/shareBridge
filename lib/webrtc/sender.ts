@@ -40,7 +40,7 @@ export async function sendSelectedFiles(args: {
   isCancelled: () => boolean;
   onFileStart: (fileId: string) => void;
   onProgress: SendFileProgressCallback;
-  workerBridge?: TransferWorkerBridge;
+  workerBridge: TransferWorkerBridge;
   resumeOffsets?: Record<string, number>;
   parallelStreams?: ParallelStreamHandle[];
   zipSourceFiles?: File[];
@@ -149,7 +149,7 @@ export async function sendSelectedFiles(args: {
             const copy = new ArrayBuffer(chunk.byteLength);
             new Uint8Array(copy).set(chunk);
 
-            if (workerBridge) {
+            {
               const packed = await workerBridge.packRawBuffer({
                 buffer: copy,
                 fileIndex,
@@ -159,8 +159,6 @@ export async function sendSelectedFiles(args: {
                 compress: false
               });
               channel.send(packed.frame);
-            } else {
-              channel.send(copy);
             }
             zipOffset += chunk.byteLength;
             totalSent += chunk.byteLength;
@@ -176,7 +174,7 @@ export async function sendSelectedFiles(args: {
       }
 
       const openParallel = parallelStreams.filter((s) => s.channel.readyState === 'open').map((s) => s.channel);
-      const useParallel = Boolean(workerBridge) && item.file.size > MULTI_PC_THRESHOLD_BYTES && openParallel.length > 0;
+      const useParallel = item.file.size > MULTI_PC_THRESHOLD_BYTES && openParallel.length > 0;
       const streamChannels = useParallel ? [channel, ...openParallel].slice(0, 4) : [channel];
       activeStreams = streamChannels.length;
 
@@ -214,7 +212,7 @@ export async function sendSelectedFiles(args: {
             }
 
             const end = Math.min(offset + chunkSize, range.end);
-            if (workerBridge) {
+            {
               const packed = await workerBridge.packFileSlice({
                 file: item.file,
                 fileIndex,
@@ -229,16 +227,6 @@ export async function sendSelectedFiles(args: {
               }
               try {
                 streamChannel.send(packed.frame);
-              } catch {
-                throw new Error('Transfer connection lost while sending file data.');
-              }
-            } else {
-              const buffer = await item.file.slice(offset, end).arrayBuffer();
-              if (streamChannel.readyState !== 'open') {
-                throw new Error('Transfer connection lost. WebRTC data channel was closed.');
-              }
-              try {
-                streamChannel.send(buffer);
               } catch {
                 throw new Error('Transfer connection lost while sending file data.');
               }

@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { IconArrowDown, IconArrowUp, IconClock, IconLock, IconSettings, IconWifi } from './Icons';
+import { IconArrowDown, IconArrowUp, IconClock, IconLock, IconSettings } from './Icons';
 
 interface WorkflowSidebarProps {
   active: 'send' | 'receive';
@@ -11,7 +11,6 @@ interface WorkflowSidebarProps {
 const NAV_ITEMS = [
   { href: '/send', label: 'Send', Icon: IconArrowUp },
   { href: '/receive', label: 'Receive', Icon: IconArrowDown },
-  { href: '/offline', label: 'Hotspot', Icon: IconWifi },
   { href: '/history', label: 'History', Icon: IconClock },
   { href: '/settings', label: 'Settings', Icon: IconSettings }
 ];
@@ -40,7 +39,7 @@ export default function WorkflowSidebar({ active }: WorkflowSidebarProps) {
       </nav>
       <div className="workflowPrivacyNote">
         <IconLock />
-        <p><strong>Zero-knowledge E2EE</strong>Files stream directly via WebRTC + AES-256-GCM.</p>
+        <p><strong>Zero-knowledge E2EE</strong>Files stream via WebRTC, or encrypted relay fallback, with AES-256-GCM.</p>
       </div>
     </aside>
   );

@@ -1,6 +1,6 @@
 import Link from 'next/link';
 import LandingTransferCard from '@/components/LandingTransferCard';
-import { IconCheck, IconLock, IconQrCode, IconWifi } from '@/components/Icons';
+import { IconCheck, IconLock, IconQrCode } from '@/components/Icons';
 
 export default function HomePage() {
   return (
@@ -9,15 +9,14 @@ export default function HomePage() {
         <div className="heroLeft">
           <h1>Share files &amp; text directly between devices.</h1>
           <p className="heroSubtitle">
-            End-to-end encrypted WebRTC transfers with zero-knowledge join codes, parallel chunk streaming, and automatic byte-offset resume.
+            End-to-end encrypted transfers with zero-knowledge join codes, direct WebRTC streaming, and an encrypted relay fallback when networks block a direct connection.
           </p>
           <div className="heroCtaRow">
             <Link className="button buttonPrimary" href="/send">
               Start Transfer
             </Link>
-            <Link className="button buttonGhost" href="/offline">
-              <IconWifi />
-              <span>Offline Hotspot</span>
+            <Link className="button buttonGhost" href="/receive">
+              <span>Receive Files</span>
             </Link>
           </div>
           <ul className="trustList" aria-label="Security and performance guarantees">
@@ -69,9 +68,9 @@ export default function HomePage() {
 
       <section className="shell securityBand" id="security">
         <div className="securitySummary">
-          <h2>Direct peer transport with instant Redis purge.</h2>
+          <h2>Direct peer transport, encrypted relay fallback.</h2>
           <p>
-            Payloads never touch storage servers. Ephemeral signaling metadata purges immediately upon completion, and paired browsers reconnect in one click using non-extractable IndexedDB keys.
+            Files stream directly between devices when possible. When networks block a direct path, encrypted pieces relay through the server and are deleted as they are acknowledged; the server never sees file contents.
           </p>
         </div>
         <div className="securityItems">
@@ -84,7 +83,7 @@ export default function HomePage() {
           <div className="securityItem">
             <div>
               <strong>Strict relay control</strong>
-              <p>Disable TURN fallback in Settings to enforce direct LAN and P2P paths only.</p>
+              <p>Disable relay fallback in Settings to enforce direct LAN and P2P paths only.</p>
             </div>
           </div>
           <div className="securityItem">
@@ -95,8 +94,8 @@ export default function HomePage() {
           </div>
           <div className="securityItem">
             <div>
-              <strong>Offline QR hotspot mode</strong>
-              <p>Exchange compressed stripped SDP offers and answers locally with zero internet.</p>
+              <strong>Cross-network relay fallback</strong>
+              <p>Different networks or a mid-transfer network change reconnect and resume from the last acknowledged piece.</p>
             </div>
           </div>
         </div>

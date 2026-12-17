@@ -105,7 +105,9 @@ export function parseJoinInput(rawInput: string): ParsedJoinInput {
 
 export function buildReceiverDeepLink(origin: string, joinSecret: string): string {
   const cleanOrigin = (origin || 'https://sharebridge.my.id').replace(/\/+$/, '');
-  return `${cleanOrigin}/receive?code=${encodeURIComponent(joinSecret)}`;
+  // Secret in the fragment, not the query string: fragments are not sent to
+  // the server, so the join secret stays out of server/proxy logs.
+  return `${cleanOrigin}/receive#secret=${encodeURIComponent(joinSecret)}`;
 }
 
 export async function generateEcdhKeyPair(): Promise<CryptoKeyPair> {
@@ -180,10 +182,14 @@ export function buildChunkIv(streamId: number, chunkSeq: number): Uint8Array {
 export async function encryptFramePayload(
   key: CryptoKey,
   plaintext: Uint8Array,
-  streamId: number,
-  chunkSeq: number
+  // Kept for call-site compatibility; IVs are random per frame because
+  // streamId/chunkSeq repeat across files, resumes and relay retries under
+  // the same session key, and AES-GCM nonce reuse is catastrophic.
+  _streamId?: number,
+  _chunkSeq?: number
 ): Promise<Uint8Array> {
-  const iv = buildChunkIv(streamId, chunkSeq);
+  const iv = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(iv);
   const ciphertext = new Uint8Array(
     await globalThis.crypto.subtle.encrypt(
       { name: 'AES-GCM', iv: toArrayBuffer(iv) },

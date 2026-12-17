@@ -1,0 +1,376 @@
+import type { PeerRole } from '@/lib/types';
+import {
+  enforceRateLimit,
+  isSameOrigin,
+  noStoreJson,
+  normalizeSessionKey,
+  SESSION_TTL_SECONDS
+} from '@/lib/server/security';
+import { delMany, get, getMany, hasRedis, put } from '@/lib/server/store';
+import { authenticateSignal } from '@/lib/server/signalAuth';
+import {
+  extendSessionTtl,
+  purgeRelay,
+  relayItemKey,
+  relayMetaKey,
+  sessionKey
+} from '@/lib/server/sessionKeys';
+import {
+  isValidEcdhPublicKeyJwk,
+  isValidRelayChunkData,
+  RELAY_MAX_BODY_BYTES,
+  relaySeqWithinWindow,
+  sanitizeRelayIdentity,
+  validateFileManifest,
+  validateRelayEvent,
+  validateResumeOffsets,
+  type RelayItem,
+  type RelayState
+} from '@/lib/relay/protocol';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+export const revalidate = 0;
+
+type RelayAction = 'offer' | 'state' | 'accept' | 'put' | 'get' | 'ack' | 'cancel';
+
+type RelayBody = {
+  action?: RelayAction;
+  code?: string;
+  role?: PeerRole;
+  token?: string;
+  senderPublicKey?: unknown;
+  receiverPublicKey?: unknown;
+  identity?: unknown;
+  manifest?: unknown;
+  resumeOffsets?: unknown;
+  seq?: unknown;
+  afterSeq?: unknown;
+  ackedSeq?: unknown;
+  complete?: unknown;
+  item?: unknown;
+};
+
+type StoredSession = {
+  status?: string;
+  shortCode?: string;
+  files?: unknown;
+};
+
+function publicState(meta: RelayState | null) {
+  if (!meta) return null;
+  return {
+    status: meta.status,
+    senderPublicKey: meta.senderPublicKey,
+    receiverPublicKey: meta.receiverPublicKey,
+    senderIdentity: meta.senderIdentity,
+    receiverIdentity: meta.receiverIdentity,
+    manifest: meta.manifest,
+    resumeOffsets: meta.resumeOffsets,
+    ackedSeq: meta.ackedSeq,
+    maxSeq: meta.maxSeq
+  };
+}
+
+async function loadMeta(code: string): Promise<RelayState | null> {
+  const raw = await get(relayMetaKey(code));
+  if (!raw) return null;
+  try {
+    const meta = JSON.parse(raw) as RelayState;
+    if (!meta || typeof meta !== 'object' || !Array.isArray(meta.manifest)) return null;
+    return meta;
+  } catch {
+    return null;
+  }
+}
+
+async function saveMeta(code: string, meta: RelayState): Promise<void> {
+  meta.updatedAt = Date.now();
+  await put(relayMetaKey(code), JSON.stringify(meta), SESSION_TTL_SECONDS);
+}
+
+export async function POST(request: Request) {
+  try {
+    if (!isSameOrigin(request)) {
+      return noStoreJson({ success: false, error: 'Invalid request origin.' }, { status: 403 });
+    }
+    if (!hasRedis()) {
+      return noStoreJson(
+        {
+          success: false,
+          error: 'Shared session storage is not configured.',
+          code: 'MISSING_SESSION_STORE',
+          reasons: ['Add UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN to your deployment']
+        },
+        { status: 503 }
+      );
+    }
+    if (!(await enforceRateLimit(request, 'relay', 1800))) {
+      return noStoreJson({ success: false, error: 'Relay rate limit exceeded.' }, { status: 429 });
+    }
+
+    const raw = await request.text();
+    if (raw.length > RELAY_MAX_BODY_BYTES) {
+      return noStoreJson({ success: false, error: 'Relay item is too large.' }, { status: 413 });
+    }
+    let body: RelayBody;
+    try {
+      body = JSON.parse(raw) as RelayBody;
+    } catch {
+      return noStoreJson({ success: false, error: 'Invalid request body.' }, { status: 400 });
+    }
+
+    const code = normalizeSessionKey(body.code);
+    const role = body.role === 'sender' || body.role === 'receiver' ? body.role : null;
+    const token = typeof body.token === 'string' ? body.token : '';
+    const action = body.action;
+    if (!code || !role || !token || !action) {
+      return noStoreJson({ success: false, error: 'Invalid relay credentials.' }, { status: 400 });
+    }
+    if (!(await authenticateSignal(code, role, token))) {
+      return noStoreJson(
+        { success: false, error: 'Transfer code not found', code: 'SESSION_NOT_FOUND' },
+        { status: 401 }
+      );
+    }
+
+    const rawSession = await get(sessionKey(code));
+    if (!rawSession) {
+      return noStoreJson(
+        { success: false, error: 'Transfer code not found', code: 'SESSION_NOT_FOUND' },
+        { status: 404 }
+      );
+    }
+    let session: StoredSession = {};
+    try {
+      session = JSON.parse(rawSession) as StoredSession;
+    } catch {
+      return noStoreJson({ success: false, error: 'Corrupt session data' }, { status: 500 });
+    }
+
+    if (action === 'state') {
+      const meta = await loadMeta(code);
+      return noStoreJson({ success: true, relay: publicState(meta) });
+    }
+
+    if (action === 'offer') {
+      if (role !== 'sender') {
+        return noStoreJson({ success: false, error: 'Only the sender can offer relay.' }, { status: 403 });
+      }
+      if (!['approved', 'signaling', 'connected', 'transferring'].includes(session.status || '')) {
+        return noStoreJson(
+          { success: false, error: 'Transfer has not been approved yet.', code: 'NOT_APPROVED' },
+          { status: 409 }
+        );
+      }
+      if (!isValidEcdhPublicKeyJwk(body.senderPublicKey)) {
+        return noStoreJson({ success: false, error: 'Invalid sender public key.' }, { status: 400 });
+      }
+      const manifest = validateFileManifest(body.manifest);
+      if (!manifest) {
+        return noStoreJson({ success: false, error: 'Invalid file manifest.' }, { status: 400 });
+      }
+
+      const existing = await loadMeta(code);
+      if (existing && existing.status !== 'cancelled' && existing.status !== 'complete') {
+        const sameKey =
+          existing.senderPublicKey.x === body.senderPublicKey.x &&
+          existing.senderPublicKey.y === body.senderPublicKey.y;
+        if (!sameKey) {
+          return noStoreJson(
+            { success: false, error: 'Relay already offered with a different key.', code: 'RELAY_CONFLICT' },
+            { status: 409 }
+          );
+        }
+        await extendSessionTtl(code, session);
+        return noStoreJson({ success: true, relay: publicState(existing) });
+      }
+
+      const meta: RelayState = {
+        status: 'offered',
+        senderPublicKey: {
+          kty: 'EC',
+          crv: 'P-256',
+          x: body.senderPublicKey.x,
+          y: body.senderPublicKey.y
+        },
+        senderIdentity: sanitizeRelayIdentity(body.identity),
+        manifest,
+        resumeOffsets: {},
+        ackedSeq: -1,
+        maxSeq: -1,
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      };
+      await saveMeta(code, meta);
+      await extendSessionTtl(code, session);
+      return noStoreJson({ success: true, relay: publicState(meta) });
+    }
+
+    const meta = await loadMeta(code);
+    if (!meta) {
+      return noStoreJson(
+        { success: false, error: 'Relay has not been offered.', code: 'RELAY_NOT_OFFERED' },
+        { status: 404 }
+      );
+    }
+
+    if (action === 'accept') {
+      if (role !== 'receiver') {
+        return noStoreJson({ success: false, error: 'Only the receiver can accept relay.' }, { status: 403 });
+      }
+      if (!isValidEcdhPublicKeyJwk(body.receiverPublicKey)) {
+        return noStoreJson({ success: false, error: 'Invalid receiver public key.' }, { status: 400 });
+      }
+      if (meta.status === 'accepted') {
+        const sameKey =
+          meta.receiverPublicKey?.x === body.receiverPublicKey.x &&
+          meta.receiverPublicKey?.y === body.receiverPublicKey.y;
+        if (!sameKey) {
+          return noStoreJson(
+            { success: false, error: 'Relay already accepted with a different key.', code: 'RELAY_CONFLICT' },
+            { status: 409 }
+          );
+        }
+        return noStoreJson({ success: true, relay: publicState(meta) });
+      }
+      if (meta.status !== 'offered') {
+        return noStoreJson(
+          { success: false, error: `Relay is ${meta.status}.`, code: 'RELAY_CLOSED' },
+          { status: 409 }
+        );
+      }
+      meta.status = 'accepted';
+      meta.receiverPublicKey = {
+        kty: 'EC',
+        crv: 'P-256',
+        x: body.receiverPublicKey.x,
+        y: body.receiverPublicKey.y
+      };
+      meta.receiverIdentity = sanitizeRelayIdentity(body.identity);
+      meta.resumeOffsets = validateResumeOffsets(body.resumeOffsets, meta.manifest);
+      await saveMeta(code, meta);
+      await extendSessionTtl(code, session);
+      return noStoreJson({ success: true, relay: publicState(meta) });
+    }
+
+    if (action === 'put') {
+      if (role !== 'sender') {
+        return noStoreJson({ success: false, error: 'Only the sender can send relay items.' }, { status: 403 });
+      }
+      if (meta.status !== 'accepted') {
+        return noStoreJson(
+          { success: false, error: 'Relay is not accepted yet.', code: 'RELAY_NOT_ACCEPTED', relay: publicState(meta) },
+          { status: 409 }
+        );
+      }
+      const seq = typeof body.seq === 'number' ? body.seq : NaN;
+      if (!relaySeqWithinWindow(seq, meta.ackedSeq)) {
+        return noStoreJson(
+          {
+            success: false,
+            error: 'Relay item is outside the acknowledgement window.',
+            code: 'RELAY_WINDOW',
+            relay: publicState(meta)
+          },
+          { status: 409 }
+        );
+      }
+      const rawItem = body.item as { kind?: unknown; data?: unknown; event?: unknown } | null;
+      let item: RelayItem;
+      if (rawItem?.kind === 'chunk') {
+        if (!isValidRelayChunkData(rawItem.data)) {
+          return noStoreJson({ success: false, error: 'Invalid relay chunk data.' }, { status: 400 });
+        }
+        item = { seq, kind: 'chunk', data: rawItem.data };
+      } else if (rawItem?.kind === 'event') {
+        const event = validateRelayEvent(rawItem.event, meta.manifest);
+        if (!event) {
+          return noStoreJson({ success: false, error: 'Invalid relay event.' }, { status: 400 });
+        }
+        item = { seq, kind: 'event', event };
+      } else {
+        return noStoreJson({ success: false, error: 'Invalid relay item.' }, { status: 400 });
+      }
+
+      await put(relayItemKey(code, seq), JSON.stringify(item), SESSION_TTL_SECONDS);
+      if (seq > meta.maxSeq) meta.maxSeq = seq;
+      const stale = Date.now() - meta.updatedAt > 60_000;
+      await saveMeta(code, meta);
+      if (stale) await extendSessionTtl(code, session);
+      return noStoreJson({ success: true, ackedSeq: meta.ackedSeq, maxSeq: meta.maxSeq });
+    }
+
+    if (action === 'get') {
+      if (role !== 'receiver') {
+        return noStoreJson({ success: false, error: 'Only the receiver can read relay items.' }, { status: 403 });
+      }
+      const afterSeq =
+        typeof body.afterSeq === 'number' && Number.isSafeInteger(body.afterSeq)
+          ? body.afterSeq
+          : -1;
+      const wanted: number[] = [];
+      for (let seq = afterSeq + 1; seq <= Math.min(meta.maxSeq, afterSeq + 4); seq += 1) {
+        wanted.push(seq);
+      }
+      const values = await getMany(wanted.map((seq) => relayItemKey(code, seq)));
+      const items: RelayItem[] = [];
+      for (let index = 0; index < wanted.length; index += 1) {
+        const value = values[index];
+        if (!value) break; // gap: sender has not stored this seq yet
+        try {
+          const item = JSON.parse(value) as RelayItem;
+          if (item.seq !== wanted[index]) break;
+          items.push(item);
+        } catch {
+          break;
+        }
+      }
+      return noStoreJson({ success: true, items, relay: publicState(meta) });
+    }
+
+    if (action === 'ack') {
+      if (role !== 'receiver') {
+        return noStoreJson({ success: false, error: 'Only the receiver can acknowledge relay items.' }, { status: 403 });
+      }
+      const ackedSeq =
+        typeof body.ackedSeq === 'number' && Number.isSafeInteger(body.ackedSeq)
+          ? body.ackedSeq
+          : NaN;
+      if (!Number.isSafeInteger(ackedSeq) || ackedSeq < -1 || ackedSeq > meta.maxSeq) {
+        return noStoreJson({ success: false, error: 'Invalid acknowledgement.' }, { status: 400 });
+      }
+      if (ackedSeq > meta.ackedSeq) {
+        const keys: string[] = [];
+        for (let seq = meta.ackedSeq + 1; seq <= ackedSeq; seq += 1) {
+          keys.push(relayItemKey(code, seq));
+        }
+        await delMany(keys);
+        meta.ackedSeq = ackedSeq;
+      }
+      if (body.complete === true) meta.status = 'complete';
+      const stale = Date.now() - meta.updatedAt > 60_000;
+      await saveMeta(code, meta);
+      if (stale) await extendSessionTtl(code, session);
+      return noStoreJson({ success: true, ackedSeq: meta.ackedSeq, status: meta.status });
+    }
+
+    if (action === 'cancel') {
+      meta.status = 'cancelled';
+      await saveMeta(code, meta);
+      await purgeRelay(code);
+      // Keep a tombstone briefly so the peer polling state sees the cancel
+      // instead of a vanished relay it might retry against.
+      await saveMeta(code, meta);
+      return noStoreJson({ success: true, relay: publicState(meta) });
+    }
+
+    return noStoreJson({ success: false, error: 'Unsupported relay action.' }, { status: 400 });
+  } catch (err) {
+    console.error('Relay request failed:', err instanceof Error ? err.message : err);
+    return noStoreJson(
+      { success: false, error: 'Relay request failed. Please retry.', code: 'INTERNAL_SERVER_ERROR' },
+      { status: 500 }
+    );
+  }
+}

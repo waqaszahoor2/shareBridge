@@ -15,7 +15,8 @@ interface ConnectionPathBadgeProps {
 const ROUTE_LABELS: Record<IceRouteType, { text: string; tone: string }> = {
   lan: { text: 'Direct LAN', tone: 'badgeLan' },
   direct: { text: 'Direct P2P', tone: 'badgeDirect' },
-  relay: { text: 'Encrypted Relay', tone: 'badgeRelay' },
+  relay: { text: 'TURN Relay', tone: 'badgeRelay' },
+  'server-relay': { text: 'Relay Fallback', tone: 'badgeRelay' },
   unknown: { text: 'Negotiating Path', tone: 'badgePending' }
 };
 

@@ -21,7 +21,7 @@ export default function FileUploader({
   const folderAttrs = { webkitdirectory: '', directory: '' } as Record<string, string>;
 
   function handleChange(event: ChangeEvent<HTMLInputElement>, fromFolder = false) {
-    const files = Array.from(event.target.files || []).filter((f) => f.size > 0);
+    const files = Array.from(event.target.files || []);
     if (files.length > 0) {
       onFilesSelected(files, fromFolder);
     }

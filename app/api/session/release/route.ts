@@ -1,5 +1,6 @@
 import { enforceRateLimit, isSameOrigin, noStoreJson, normalizeSessionKey, safeSecretEquals } from '@/lib/server/security';
-import { del, get, put } from '@/lib/server/store';
+import { del, get, hasRedis, put } from '@/lib/server/store';
+import { purgeRelay } from '@/lib/server/sessionKeys';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -11,13 +12,20 @@ export async function POST(request: Request) {
       return noStoreJson({ success: false, error: 'Invalid origin' }, { status: 403 });
     }
 
+    if (!hasRedis()) {
+      return noStoreJson({ success: false, error: 'Shared session storage is not configured.' }, { status: 503 });
+    }
     if (!(await enforceRateLimit(request, 'release', 40))) {
       return noStoreJson({ success: false, error: 'Rate limit exceeded' }, { status: 429 });
     }
 
     let body: { code?: string; receiverId?: string; resumeToken?: string; token?: string; purge?: boolean };
     try {
-      body = await request.json();
+      const raw = await request.text();
+      if (raw.length > 8_192) {
+        return noStoreJson({ success: false, error: 'Payload too large' }, { status: 413 });
+      }
+      body = JSON.parse(raw) as typeof body;
     } catch {
       return noStoreJson({ success: false, error: 'Invalid JSON' }, { status: 400 });
     }
@@ -68,6 +76,7 @@ export async function POST(request: Request) {
       await del(`pb:sig_seq:${code}`);
       await del(`peerbridge-signal:${code}:sender`);
       await del(`peerbridge-signal:${code}:receiver`);
+      await purgeRelay(code);
       return noStoreJson({ success: true, released: true, purged: true });
     }
 
@@ -91,6 +100,13 @@ export async function POST(request: Request) {
             delete sessionObj.receiverId;
             delete sessionObj.receiverTokenHash;
             await put(`pb:session:${code}`, JSON.stringify(sessionObj), 600);
+          } else if (['approved', 'signaling', 'connected', 'transferring'].includes(sessionObj.status)) {
+            // Receiver cancelled after approval: close the session instead
+            // of leaving it 'approved' for a different receiver to claim.
+            sessionObj.status = 'declined';
+            sessionObj.updatedAt = Date.now();
+            await put(`pb:session:${code}`, JSON.stringify(sessionObj), 600);
+            await purgeRelay(code);
           }
         } catch {}
       }

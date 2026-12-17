@@ -21,14 +21,18 @@ function cleanLocalKey(key: string) {
   if (list && list.expiresAt <= now()) localLists.delete(key);
 }
 
-function getRedisConfig(): { url?: string; token?: string } {
-  const url =
-    process.env.UPSTASH_REDIS_REST_URL ||
-    process.env.KV_REST_API_URL ||
-    process.env.VERCEL_KV_API_URL ||
-    process.env.KV_URL ||
-    process.env.REDIS_URL ||
-    process.env.REST_KV_URL;
+export function getRedisConfig(): { url?: string; token?: string } {
+  const candidates = [
+    process.env.UPSTASH_REDIS_REST_URL,
+    process.env.KV_REST_API_URL,
+    process.env.VERCEL_KV_API_URL,
+    process.env.KV_URL,
+    process.env.REDIS_URL,
+    process.env.REST_KV_URL
+  ];
+  // Only an HTTPS REST endpoint works here; a redis:// URL would fail every
+  // fetch() while looking "configured", so ignore non-HTTPS values.
+  const url = candidates.find((value) => value && /^https:\/\//i.test(value.trim()))?.trim();
 
   const token =
     process.env.UPSTASH_REDIS_REST_TOKEN ||
@@ -54,9 +58,8 @@ async function redisCommand<T = unknown>(args: Array<string | number>): Promise<
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8_000);
-  let response: Response;
   try {
-    response = await fetch(url, {
+    const response = await fetch(url, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -67,14 +70,13 @@ async function redisCommand<T = unknown>(args: Array<string | number>): Promise<
       cache: 'no-store',
       signal: controller.signal
     });
+    if (!response.ok) throw new Error(`Redis HTTP request failed (${response.status})`);
+    const data = (await response.json()) as { result?: T; error?: string };
+    if (data.error) throw new Error(`Redis command error: ${data.error}`);
+    return data.result as T;
   } finally {
     clearTimeout(timeout);
   }
-
-  if (!response.ok) throw new Error(`Redis HTTP request failed (${response.status})`);
-  const data = (await response.json()) as { result?: T; error?: string };
-  if (data.error) throw new Error(`Redis command error: ${data.error}`);
-  return data.result as T;
 }
 
 async function redisPipeline(commands: Array<Array<string | number>>): Promise<unknown[]> {
@@ -85,9 +87,8 @@ async function redisPipeline(commands: Array<Array<string | number>>): Promise<u
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8_000);
-  let response: Response;
   try {
-    response = await fetch(`${url.replace(/\/+$/, '')}/pipeline`, {
+    const response = await fetch(`${url.replace(/\/+$/, '')}/pipeline`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -98,18 +99,17 @@ async function redisPipeline(commands: Array<Array<string | number>>): Promise<u
       cache: 'no-store',
       signal: controller.signal
     });
+    if (!response.ok) throw new Error(`Redis pipeline request failed (${response.status})`);
+    const results = (await response.json()) as Array<{ result?: unknown; error?: string }>;
+    if (!Array.isArray(results) || results.length !== commands.length) {
+      throw new Error('Redis pipeline returned an invalid response.');
+    }
+    const failed = results.find((item) => item.error);
+    if (failed?.error) throw new Error(`Redis pipeline command error: ${failed.error}`);
+    return results.map((item) => item.result);
   } finally {
     clearTimeout(timeout);
   }
-
-  if (!response.ok) throw new Error(`Redis pipeline request failed (${response.status})`);
-  const results = (await response.json()) as Array<{ result?: unknown; error?: string }>;
-  if (!Array.isArray(results) || results.length !== commands.length) {
-    throw new Error('Redis pipeline returned an invalid response.');
-  }
-  const failed = results.find((item) => item.error);
-  if (failed?.error) throw new Error(`Redis pipeline command error: ${failed.error}`);
-  return results.map((item) => item.result);
 }
 
 async function safeRedisCommand<T = unknown>(args: Array<string | number>): Promise<{ ok: boolean; result?: T }> {
@@ -203,10 +203,12 @@ export async function readSignals(key: string): Promise<string[]> {
 
 export async function incrementWithTtl(key: string, ttlSeconds: number): Promise<number> {
   if (hasRedis()) {
-    const res = await safeRedisCommand<number>(['INCR', key]);
-    if (res.ok && res.result !== undefined) {
-      if (res.result === 1) await safeRedisCommand(['EXPIRE', key, ttlSeconds]);
-      return Number(res.result);
+    const res = await safeRedisPipeline([
+      ['INCR', key],
+      ['EXPIRE', key, ttlSeconds]
+    ]);
+    if (res.ok && res.results && res.results[0] !== undefined) {
+      return Number(res.results[0]);
     }
   }
 
@@ -214,4 +216,77 @@ export async function incrementWithTtl(key: string, ttlSeconds: number): Promise
   const current = Number(localKv.get(key)?.value ?? '0') + 1;
   localKv.set(key, { value: String(current), expiresAt: now() + ttlSeconds * 1000 });
   return current;
+}
+
+/** Real reachability check for /api/health; env presence alone proves nothing. */
+export async function pingStore(timeoutMs = 2_000): Promise<boolean> {
+  if (!hasRedis()) return false;
+  const { url, token } = getRedisConfig();
+  if (!url || !token) return false;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        'User-Agent': 'ShareBridge/1.0'
+      },
+      body: JSON.stringify(['PING']),
+      cache: 'no-store',
+      signal: controller.signal
+    });
+    if (!response.ok) return false;
+    const data = (await response.json()) as { result?: unknown; error?: string };
+    return !data.error && data.result === 'PONG';
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/** Refresh TTLs for existing keys; missing keys are left missing. */
+export async function touch(keys: string[], ttlSeconds: number): Promise<void> {
+  const unique = [...new Set(keys.filter(Boolean))];
+  if (!unique.length) return;
+  if (hasRedis()) {
+    const res = await safeRedisPipeline(unique.map((key) => ['EXPIRE', key, ttlSeconds]));
+    if (res.ok) return;
+  }
+  for (const key of unique) {
+    cleanLocalKey(key);
+    const item = localKv.get(key);
+    if (item) item.expiresAt = now() + ttlSeconds * 1000;
+    const list = localLists.get(key);
+    if (list) list.expiresAt = now() + ttlSeconds * 1000;
+  }
+}
+
+export async function getMany(keys: string[]): Promise<Array<string | null>> {
+  if (!keys.length) return [];
+  if (hasRedis()) {
+    const res = await safeRedisCommand<Array<string | null>>(['MGET', ...keys]);
+    if (res.ok && Array.isArray(res.result)) {
+      return keys.map((_, index) => res.result?.[index] ?? null);
+    }
+  }
+  return keys.map((key) => {
+    cleanLocalKey(key);
+    return localKv.get(key)?.value ?? null;
+  });
+}
+
+export async function delMany(keys: string[]): Promise<void> {
+  const unique = [...new Set(keys.filter(Boolean))];
+  if (!unique.length) return;
+  if (hasRedis()) {
+    const res = await safeRedisCommand(['DEL', ...unique]);
+    if (res.ok) return;
+  }
+  for (const key of unique) {
+    localKv.delete(key);
+    localLists.delete(key);
+  }
 }

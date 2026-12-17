@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { PeerRole, SignalMessage, SignalType } from '@/lib/types';
 import { enforceRateLimit, isSameOrigin, noStoreJson, normalizeSessionKey, SESSION_TTL_SECONDS } from '@/lib/server/security';
-import { hasRedis, incrementWithTtl, pushSignal, readSignals } from '@/lib/server/store';
+import { hasRedis, incrementWithTtl, pushSignal, readSignals, touch } from '@/lib/server/store';
 import { authenticateSignal } from '@/lib/server/signalAuth';
 import { emitSignal } from '@/lib/server/signalRealtime';
 
@@ -22,6 +22,18 @@ type SignalBody = {
 };
 
 export async function POST(request: Request) {
+  try {
+    return await handleSignal(request);
+  } catch (err) {
+    console.error('Signal request failed:', err instanceof Error ? err.message : err);
+    return noStoreJson(
+      { success: false, error: 'Signaling failed. Please retry.', code: 'INTERNAL_SERVER_ERROR' },
+      { status: 500 }
+    );
+  }
+}
+
+async function handleSignal(request: Request) {
   if (!isSameOrigin(request)) {
     return noStoreJson({ success: false, error: 'Invalid request origin.' }, { status: 403 });
   }
@@ -47,12 +59,12 @@ export async function POST(request: Request) {
   }
 
   const contentLength = Number(request.headers.get('content-length') ?? '0');
-  if (contentLength > 100_000) {
+  if (contentLength > 65_536) {
     return noStoreJson({ success: false, error: 'Signal message is too large.' }, { status: 413 });
   }
 
   const raw = await request.text();
-  if (raw.length > 100_000) {
+  if (raw.length > 65_536) {
     return noStoreJson({ success: false, error: 'Signal message is too large.' }, { status: 413 });
   }
 
@@ -114,6 +126,9 @@ export async function POST(request: Request) {
     if (!body.type || !allowedTypes.has(body.type)) {
       return noStoreJson({ success: false, error: 'Unsupported signal type.' }, { status: 400 });
     }
+    if (!body.payload || typeof body.payload !== 'object') {
+      return noStoreJson({ success: false, error: 'Invalid signal payload.' }, { status: 400 });
+    }
 
     const seq = await incrementWithTtl(`pb:sig_seq:${code}`, SESSION_TTL_SECONDS);
 
@@ -127,6 +142,9 @@ export async function POST(request: Request) {
 
     const destination: PeerRole = role === 'sender' ? 'receiver' : 'sender';
     await pushSignal(`pb:sig:${code}:${destination}`, JSON.stringify(message), SESSION_TTL_SECONDS);
+    // Keep the sequence counter alive as long as signaling is active;
+    // otherwise it expires and seq resets, silently filtering new signals.
+    await touch([`pb:sig_seq:${code}`], SESSION_TTL_SECONDS);
     try {
       await emitSignal(code, destination, message);
     } catch (error) {

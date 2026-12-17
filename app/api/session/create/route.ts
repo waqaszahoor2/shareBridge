@@ -1,5 +1,5 @@
 import { createCode, createSecret, enforceRateLimit, hashSecret, isSameOrigin, noStoreJson, SESSION_TTL_SECONDS } from '@/lib/server/security';
-import { hasRedis, put, putIfAbsent } from '@/lib/server/store';
+import { del, hasRedis, putIfAbsent } from '@/lib/server/store';
 import type { FileMeta } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -82,7 +82,18 @@ export async function POST(request: Request) {
       }
       if (raw) {
         const parsed = JSON.parse(raw) as { files?: unknown; discoveryHash?: unknown };
-        if (typeof parsed.discoveryHash === 'string' && /^[a-f0-9]{64}$/i.test(parsed.discoveryHash.trim())) {
+        if (parsed.discoveryHash !== undefined && parsed.discoveryHash !== null && parsed.discoveryHash !== '') {
+          if (typeof parsed.discoveryHash !== 'string' || !/^[a-f0-9]{64}$/i.test(parsed.discoveryHash.trim())) {
+            return noStoreJson(
+              {
+                success: false,
+                error: 'Invalid discovery hash.',
+                code: 'INVALID_DISCOVERY_HASH',
+                reasons: ['Discovery hash must be a SHA-256 hex digest']
+              },
+              { status: 400 }
+            );
+          }
           discoveryHash = parsed.discoveryHash.trim().toLowerCase();
         }
         if (!Array.isArray(parsed.files)) {
@@ -137,13 +148,13 @@ export async function POST(request: Request) {
             );
           }
 
-          if (typeof f.size !== 'number' || !Number.isSafeInteger(f.size) || f.size <= 0) {
+          if (typeof f.size !== 'number' || !Number.isSafeInteger(f.size) || f.size < 0) {
             return noStoreJson(
               {
                 success: false,
                 error: `Invalid size for file "${f.name}".`,
                 code: 'INVALID_FILE_SIZE',
-                reasons: ['File size must be a positive integer in bytes']
+                reasons: ['File size must be a non-negative integer in bytes']
               },
               { status: 400 }
             );
@@ -188,7 +199,10 @@ export async function POST(request: Request) {
           seenIds.add(fileId);
 
           const rawFileSize =
-            typeof f.rawFileSize === 'number' && Number.isSafeInteger(f.rawFileSize) && f.rawFileSize > 0
+            typeof f.rawFileSize === 'number' &&
+            Number.isSafeInteger(f.rawFileSize) &&
+            f.rawFileSize >= 0 &&
+            f.rawFileSize <= MAX_TOTAL_SIZE
               ? f.rawFileSize
               : f.size;
 
@@ -286,21 +300,19 @@ export async function POST(request: Request) {
         });
       }
 
-      if (shortCode) {
-        // Collision on discoveryHash; refresh entry with new owner
-        await put(`pb:session:${discoveryHash}`, JSON.stringify(sessionData), SESSION_TTL_SECONDS);
-        return noStoreJson({
-          success: true,
-          code: shortCode,
-          shortCode,
-          discoveryHash,
-          sessionId: discoveryHash,
-          token: ownerToken,
-          expiresIn: SESSION_TTL_SECONDS,
-          expiresAt,
-          files
-        });
-      }
+      // Never overwrite an existing session: the discovery hash is known to
+      // the receiver, so overwriting would let them hijack/reset the
+      // sender's session and inherit the old receiver claim and signals.
+      if (shortCode) await del(`pb:short:${shortCode}`);
+      return noStoreJson(
+        {
+          success: false,
+          error: 'A transfer session already exists for this link.',
+          code: 'SESSION_EXISTS',
+          reasons: ['Generate a new transfer code and try again']
+        },
+        { status: 409 }
+      );
     }
 
     for (let attempt = 0; attempt < 12; attempt += 1) {

@@ -43,30 +43,91 @@ export function safeSecretEquals(secret: string, expectedHash: string): boolean 
   }
 }
 
-export function generateTurnCredentials(usernamePrefix = 'peerbridge', ttlSeconds = 86400) {
-  const secret = process.env.TURN_SECRET;
-  const rawUrls = process.env.TURN_URLS || process.env.NEXT_PUBLIC_TURN_URL;
+const TURN_SECRET_NAMES = ['TURN_SECRET', 'TURN_SHARED_SECRET', 'TURN_STATIC_AUTH_SECRET', 'COTURN_SECRET'];
+const TURN_URL_NAMES = ['TURN_URLS', 'TURN_URL', 'TURN_SERVER_URL', 'TURN_SERVERS', 'NEXT_PUBLIC_TURN_URL', 'NEXT_PUBLIC_TURN_URLS'];
+const TURN_USERNAME_NAMES = ['TURN_USERNAME', 'TURN_USER', 'NEXT_PUBLIC_TURN_USERNAME'];
+const TURN_CREDENTIAL_NAMES = ['TURN_CREDENTIAL', 'TURN_PASSWORD', 'NEXT_PUBLIC_TURN_CREDENTIAL', 'NEXT_PUBLIC_TURN_PASSWORD'];
 
-  if (secret && rawUrls) {
+function readEnvAlias(names: string[]): { name: string; value: string } | null {
+  for (const name of names) {
+    const value = process.env[name]?.trim();
+    if (!value) continue;
+    // Placeholder values copied from examples must not report as configured.
+    if (/^(your[-_]|example|placeholder|changeme|xxx|turnuser$|turnpassword$)/i.test(value)) continue;
+    return { name, value };
+  }
+  return null;
+}
+
+function parseTurnUrls(raw: string): string[] {
+  return raw
+    .split(/[\s,]+/)
+    .map((url) => url.trim())
+    .filter((url) => /^turns?:[^\s]+$/i.test(url) && !/example\.(com|org|net)/i.test(url));
+}
+
+export type TurnConfigDiagnostics = {
+  configured: boolean;
+  mode: 'hmac' | 'static' | null;
+  presentNames: string[];
+  missingNames: string[];
+  invalidNames: string[];
+};
+
+/**
+ * Names-only diagnostics so a misnamed / Preview-only / not-redeployed TURN
+ * configuration is visible from /api/health without exposing any values.
+ * Accepted forms:
+ *   HMAC:   TURN_SECRET + TURN_URLS
+ *   Static: TURN_URL(S) + TURN_USERNAME + TURN_CREDENTIAL
+ * Common aliases for each are accepted (see *_NAMES above).
+ */
+export function turnConfigDiagnostics(): TurnConfigDiagnostics {
+  const secret = readEnvAlias(TURN_SECRET_NAMES);
+  const urls = readEnvAlias(TURN_URL_NAMES);
+  const username = readEnvAlias(TURN_USERNAME_NAMES);
+  const credential = readEnvAlias(TURN_CREDENTIAL_NAMES);
+  const presentNames = [secret, urls, username, credential]
+    .filter(Boolean)
+    .map((entry) => (entry as { name: string }).name);
+  const invalidNames: string[] = [];
+  const parsedUrls = urls ? parseTurnUrls(urls.value) : [];
+  if (urls && parsedUrls.length === 0) invalidNames.push(urls.name);
+
+  if (secret && parsedUrls.length > 0) {
+    return { configured: true, mode: 'hmac', presentNames, missingNames: [], invalidNames };
+  }
+  if (parsedUrls.length > 0 && username && credential) {
+    return { configured: true, mode: 'static', presentNames, missingNames: [], invalidNames };
+  }
+  const missingNames: string[] = [];
+  if (parsedUrls.length === 0 && !invalidNames.length) missingNames.push('TURN_URLS');
+  if (!secret && !(username && credential)) {
+    // Either complete form works; report the HMAC form as the canonical fix.
+    missingNames.push('TURN_SECRET');
+    if (!username && !credential) missingNames.push('TURN_USERNAME', 'TURN_CREDENTIAL');
+    else if (!username) missingNames.push('TURN_USERNAME');
+    else if (!credential) missingNames.push('TURN_CREDENTIAL');
+  }
+  return { configured: false, mode: null, presentNames, missingNames, invalidNames };
+}
+
+export function generateTurnCredentials(usernamePrefix = 'peerbridge', ttlSeconds = 3600) {
+  const secret = readEnvAlias(TURN_SECRET_NAMES);
+  const urls = readEnvAlias(TURN_URL_NAMES);
+  const urlList = urls ? parseTurnUrls(urls.value) : [];
+
+  if (secret && urlList.length > 0) {
     const expiry = Math.floor(Date.now() / 1000) + ttlSeconds;
     const username = `${expiry}:${usernamePrefix}`;
-    const credential = createHmac('sha1', secret).update(username).digest('base64');
-    const urlList = rawUrls.split(',').map((u) => u.trim()).filter(Boolean);
-
-    return [
-      {
-        urls: urlList,
-        username,
-        credential
-      }
-    ];
+    const credential = createHmac('sha1', secret.value).update(username).digest('base64');
+    return [{ urls: urlList, username, credential }];
   }
 
-  const defaultTurn = process.env.NEXT_PUBLIC_TURN_URL;
-  const defaultUser = process.env.NEXT_PUBLIC_TURN_USERNAME;
-  const defaultPass = process.env.NEXT_PUBLIC_TURN_CREDENTIAL;
-  if (defaultTurn && defaultUser && defaultPass) {
-    return [{ urls: defaultTurn, username: defaultUser, credential: defaultPass }];
+  const username = readEnvAlias(TURN_USERNAME_NAMES);
+  const credential = readEnvAlias(TURN_CREDENTIAL_NAMES);
+  if (urlList.length > 0 && username && credential) {
+    return [{ urls: urlList, username: username.value, credential: credential.value }];
   }
 
   return [];

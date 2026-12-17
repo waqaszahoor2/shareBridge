@@ -3,6 +3,7 @@ import { Realtime } from '@upstash/realtime';
 import { z } from 'zod';
 import type { PeerRole, SignalMessage } from '@/lib/types';
 import { SESSION_TTL_SECONDS } from '@/lib/server/security';
+import { getRedisConfig } from '@/lib/server/store';
 
 const signalSchema = z.object({
   id: z.string(),
@@ -15,8 +16,7 @@ const signalSchema = z.object({
 const schema = { signal: { message: signalSchema } };
 
 function createSignalRealtime() {
-  const url = process.env.UPSTASH_REDIS_REST_URL;
-  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+  const { url, token } = getRedisConfig();
   if (!url || !token) throw new Error('Upstash Redis credentials are required for realtime signaling.');
 
   const redis = new Redis({ url, token });

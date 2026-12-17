@@ -5,7 +5,8 @@ const required = [
   'app/send/page.tsx', 'app/receive/page.tsx', 'app/api/session/create/route.ts',
   'app/api/session/join/route.ts', 'app/api/session/release/route.ts',
   'app/api/turn-credentials/route.ts', 'app/api/signal/route.ts', 'app/api/signal/stream/route.ts',
-  'app/api/health/route.ts',
+  'app/api/health/route.ts', 'app/api/relay/route.ts', 'lib/relay/protocol.ts',
+  'lib/client/relay.ts', 'lib/server/sessionKeys.ts',
   'components/SendFlow.tsx', 'components/ReceiveFlow.tsx', 'components/FileDropzone.tsx',
   'components/FileUploader.tsx', 'components/FilePreview.tsx', 'components/FileMetadata.tsx',
   'components/CreateTransferButton.tsx', 'components/TransferCode.tsx', 'components/ReceiverJoin.tsx',
@@ -34,7 +35,7 @@ for (const header of ['Content-Security-Policy', 'X-Content-Type-Options', 'Refe
 }
 
 const signal = await readFile('app/api/signal/route.ts', 'utf8');
-for (const check of ['isSameOrigin', 'enforceRateLimit', 'authenticateSignal', '100_000']) {
+for (const check of ['isSameOrigin', 'enforceRateLimit', 'authenticateSignal', '65_536']) {
   if (!signal.includes(check)) throw new Error(`Signaling security check missing: ${check}`);
 }
 
@@ -44,3 +45,15 @@ if (!signalAuth.includes('safeSecretEquals')) throw new Error('Signaling token c
 console.log('Share Bridge project validation: PASS');
 console.log(`Next.js ${pkg.dependencies.next} / React ${pkg.dependencies.react}`);
 console.log(`${required.length} required project files verified.`);
+
+const { access: accessPath } = await import('node:fs/promises');
+for (const gone of ['app/offline/page.tsx', 'components/OfflineTransferFlow.tsx', 'lib/webrtc/offlinePairing.ts']) {
+  let exists = true;
+  try { await accessPath(gone); } catch { exists = false; }
+  if (exists) throw new Error(`Removed hotspot file still present: ${gone}`);
+}
+const relayRoute = await readFile('app/api/relay/route.ts', 'utf8');
+for (const check of ['authenticateSignal', 'relaySeqWithinWindow', 'validateFileManifest']) {
+  if (!relayRoute.includes(check)) throw new Error(`Relay security check missing: ${check}`);
+}
+console.log('Relay fallback + hotspot removal checks: PASS');

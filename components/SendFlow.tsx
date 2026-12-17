@@ -7,6 +7,7 @@ import { consumePendingTransferFiles } from '@/lib/client/pendingFiles';
 import { readSettings } from '@/lib/client/settings';
 import {
   approveSession,
+  getSessionStatus,
   createTransferSession,
   declineSession,
   notifyPairedDevice,
@@ -22,7 +23,25 @@ import {
   prefetchIceServers
 } from '@/lib/webrtc/peerConnection';
 import { sendControl } from '@/lib/webrtc/dataChannel';
-import { MULTI_PC_THRESHOLD_BYTES } from '@/lib/webrtc/chunkTransfer';
+import { isCompressibleFile, MULTI_PC_THRESHOLD_BYTES } from '@/lib/webrtc/chunkTransfer';
+import {
+  arrayBufferToBase64,
+  relayOffer,
+  relayRequest,
+  relayState,
+  sleep,
+  withRelayRetry,
+  RelayRequestError,
+  type RelayCredentials
+} from '@/lib/client/relay';
+import {
+  adaptRelayChunkSize,
+  RELAY_INITIAL_CHUNK_BYTES,
+  RELAY_WINDOW,
+  type RelayEvent
+} from '@/lib/relay/protocol';
+import { sha256Hex } from '@/lib/crypto/sessionCrypto';
+import { streamFilesAsZip } from '@/lib/webrtc/zip';
 import { sendSelectedFiles, type ParallelStreamHandle } from '@/lib/webrtc/sender';
 import { TransferWorkerBridge } from '@/lib/webrtc/workerBridge';
 import {
@@ -91,6 +110,7 @@ export default function SendFlow() {
   const [pairedDevices, setPairedDevices] = useState<PairedDevice[]>([]);
   const [remotePeerDevice, setRemotePeerDevice] = useState<PairedDevice | null>(null);
   const [pairSaved, setPairSaved] = useState(false);
+  const [filesMissing, setFilesMissing] = useState(false);
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const parallelStreamsRef = useRef<ParallelStreamHandle[]>([]);
@@ -120,6 +140,10 @@ export default function SendFlow() {
   const connectionTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const apiTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const transferStartedAtRef = useRef(0);
+  const relayStartedRef = useRef(false);
+  const userCancelledRef = useRef(false);
+  const directConnectedRef = useRef(false);
+  const sessionAlreadyApprovedRef = useRef(false);
 
   const totalBytes = useMemo(() => selected.reduce((sum, item) => sum + item.file.size, 0), [selected]);
   const totalProgress = totalBytes ? Math.min(100, (sentBytes / totalBytes) * 100) : 0;
@@ -140,7 +164,7 @@ export default function SendFlow() {
     const update = () => {
       const remaining = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
       setSecondsLeft(remaining);
-      if (remaining === 0 && (stateRef.current === 'waiting-for-receiver' || stateRef.current === 'connecting' || stateRef.current === 'waiting-for-sender-approval')) {
+      if (remaining === 0 && !relayStartedRef.current && (stateRef.current === 'waiting-for-receiver' || stateRef.current === 'connecting' || stateRef.current === 'waiting-for-sender-approval')) {
         cleanupConnection();
         setState('expired');
         setPeerStatus('Transfer code expired');
@@ -174,18 +198,12 @@ export default function SendFlow() {
       if (modeParam === 'text') setSendMode('text');
     }
 
-    const handleBeforeUnload = () => {
-      if (stateRef.current === 'waiting-for-receiver' || stateRef.current === 'waiting-for-sender-approval') {
-        if (sessionIdRef.current && sessionTokenRef.current) {
-          const payload = JSON.stringify({ code: sessionIdRef.current, token: sessionTokenRef.current, purge: true });
-          if (typeof navigator !== 'undefined' && navigator.sendBeacon) {
-            navigator.sendBeacon('/api/session/release', payload);
-          }
-        }
-      }
-    };
-    window.addEventListener('beforeunload', handleBeforeUnload);
-
+    // No purge on unload: the snapshot below is how a sender survives an
+    // accidental reload / network change. The session TTL bounds how long
+    // an abandoned code stays valid, and restore revalidates with the
+    // server before showing the code as live (previously the tab purged
+    // the session on unload, then restored the snapshot and showed a dead
+    // code as "Waiting for receiver").
     if (typeof window !== 'undefined') {
       try {
         const stored = readSessionSnapshot(SENDER_STORAGE_KEY);
@@ -199,31 +217,77 @@ export default function SendFlow() {
             expiresAt: number;
           };
           if (parsed.code && parsed.token && parsed.expiresAt > Date.now()) {
-            setCode(parsed.code);
-            codeRef.current = parsed.code;
-            sessionIdRef.current = parsed.sessionId || parsed.code;
-            if (parsed.sessionSecret) {
-              sessionSecretRef.current = parsed.sessionSecret;
-              setSessionSecret(parsed.sessionSecret);
-            }
-            sessionTokenRef.current = parsed.token;
-            setExpiresAt(parsed.expiresAt);
-            if (Array.isArray(parsed.files) && parsed.files.length > 0) {
-              setSelected(parsed.files.map((meta) => ({ file: new File([], meta.name, { type: meta.type }), meta })));
-            }
-            setState('waiting-for-receiver');
-            setPeerStatus('Waiting for receiver');
-            resumeSenderStatusPolling(sessionIdRef.current, parsed.token);
+            void restoreSenderSession(parsed);
+          } else {
+            clearSessionSnapshot(SENDER_STORAGE_KEY);
           }
         }
-      } catch {}
+      } catch {
+        clearSessionSnapshot(SENDER_STORAGE_KEY);
+      }
     }
 
     return () => {
-      window.removeEventListener('beforeunload', handleBeforeUnload);
       cleanupConnection();
     };
   }, []);
+
+
+  async function restoreSenderSession(parsed: {
+    code: string;
+    sessionId?: string;
+    sessionSecret?: string;
+    token: string;
+    files: FileMeta[];
+    expiresAt: number;
+  }) {
+    const sessionKey = parsed.sessionId || parsed.code;
+    let status = '';
+    try {
+      const result = await getSessionStatus({ code: sessionKey, role: 'sender', token: parsed.token });
+      status = result.status;
+    } catch {
+      // Session is gone (expired/purged): never show the dead code as live.
+      clearSessionSnapshot(SENDER_STORAGE_KEY);
+      setState('expired');
+      setPeerStatus('Previous transfer code is no longer valid');
+      setError('Your previous transfer code expired or was cancelled. Please create a new transfer.');
+      setErrorReasons(['Codes stay valid for 10 minutes while this page is open']);
+      return;
+    }
+    if (status === 'completed' || status === 'declined') {
+      clearSessionSnapshot(SENDER_STORAGE_KEY);
+      return;
+    }
+    if (!Array.isArray(parsed.files) || parsed.files.length === 0 || parsed.files.some((f) => f.isStreamedZip)) {
+      // Streamed-ZIP originals cannot be reconstructed from metadata.
+      clearSessionSnapshot(SENDER_STORAGE_KEY);
+      setError('Your previous session could not be restored. Please select the files again and create a new code.');
+      return;
+    }
+    setCode(parsed.code);
+    codeRef.current = parsed.code;
+    sessionIdRef.current = sessionKey;
+    if (parsed.sessionSecret) {
+      sessionSecretRef.current = parsed.sessionSecret;
+      setSessionSecret(parsed.sessionSecret);
+    }
+    sessionTokenRef.current = parsed.token;
+    setExpiresAt(parsed.expiresAt);
+    // File objects do not survive a reload; placeholders carry the metadata
+    // until the user re-selects the same files (matched by name + size).
+    setSelected(parsed.files.map((meta) => ({ file: new File([], meta.name, { type: meta.type }), meta })));
+    setFilesMissing(true);
+    sessionAlreadyApprovedRef.current = ['approved', 'signaling', 'connected', 'transferring'].includes(status);
+    if (status === 'pending_approval' || sessionAlreadyApprovedRef.current) {
+      setState('waiting-for-sender-approval');
+      setPeerStatus('Session restored — re-select the same files, then approve');
+    } else {
+      setState('waiting-for-receiver');
+      setPeerStatus('Session restored — re-select the same files to continue');
+    }
+    resumeSenderStatusPolling(sessionKey, parsed.token);
+  }
 
   function resumeSenderStatusPolling(sessionKey: string, token: string) {
     stopStatusPollRef.current?.();
@@ -281,8 +345,38 @@ export default function SendFlow() {
   function addFiles(files: File[], fromFolder = false) {
     setError('');
     setErrorReasons([]);
-    const usable = files.filter((f) => f.size > 0);
+    const usable = files;
     if (!usable.length) return;
+
+    if (filesMissing) {
+      // Restored session: match re-selected files to the original manifest
+      // by name + size so the existing code/session can continue.
+      let matched = 0;
+      setSelected((current) => {
+        const pool = [...usable];
+        const next = current.map((item) => {
+          if (item.file.size === item.meta.size && item.meta.size > 0) return item;
+          const index = pool.findIndex(
+            (file) => file.name === item.meta.name && file.size === item.meta.size
+          );
+          if (index === -1) return item;
+          matched += 1;
+          const [file] = pool.splice(index, 1);
+          return { file, meta: item.meta };
+        });
+        const stillMissing = next.some(
+          (item) => item.file.size !== item.meta.size || (item.meta.size === 0 && item.file.name !== item.meta.name)
+        );
+        setFilesMissing(stillMissing);
+        if (!stillMissing) {
+          setToast({ id: Date.now().toString(), type: 'success', text: 'Files restored. You can approve the transfer now.' });
+        } else if (matched > 0) {
+          setToast({ id: Date.now().toString(), type: 'info', text: 'Some files are still missing. Re-select the remaining original files.' });
+        }
+        return next;
+      });
+      return;
+    }
 
     if (fromFolder) setStreamAsZip(true);
 
@@ -376,6 +470,10 @@ export default function SendFlow() {
     setErrorReasons([]);
     setState('creating-session');
     cancelledRef.current = false;
+    userCancelledRef.current = false;
+    relayStartedRef.current = false;
+    directConnectedRef.current = false;
+    sessionAlreadyApprovedRef.current = false;
     manifestSentRef.current = false;
     ecdhInitiatedRef.current = false;
     resumeOffsetsRef.current = {};
@@ -453,7 +551,7 @@ export default function SendFlow() {
     const handles: ParallelStreamHandle[] = [];
     for (let index = 0; index < count; index += 1) {
       try {
-        const pPc = await createPeerConnection();
+        const pPc = await createPeerConnection({ auth: { code: sessionKey, role: 'sender', token: sessionTokenRef.current } });
         const pChan = pPc.createDataChannel(`peerbridge-parallel-${index}`, {
           negotiated: true,
           id: 10 + index,
@@ -493,7 +591,9 @@ export default function SendFlow() {
   }
 
   async function approveReceiver() {
-    if (manifestSentRef.current || isApproving) return;
+    if (manifestSentRef.current || isApproving || filesMissing) return;
+    userCancelledRef.current = false;
+    cancelledRef.current = false;
     const sessionKey = sessionIdRef.current || code;
 
     stopStatusPollRef.current?.();
@@ -505,7 +605,9 @@ export default function SendFlow() {
     setPeerStatus('Approving transfer & starting receiver stream...');
 
     try {
-      await approveSession({ code: sessionKey, token: sessionTokenRef.current });
+      if (!sessionAlreadyApprovedRef.current) {
+        await approveSession({ code: sessionKey, token: sessionTokenRef.current });
+      }
       setPrepProgress(30);
 
       setState('connecting');
@@ -514,7 +616,7 @@ export default function SendFlow() {
       const workerBridge = new TransferWorkerBridge();
       workerBridgeRef.current = workerBridge;
 
-      const pc = await createPeerConnection();
+      const pc = await createPeerConnection({ auth: { code: sessionKey, role: 'sender', token: sessionTokenRef.current } });
       pcRef.current = pc;
       const controlChannel = pc.createDataChannel('peerbridge-control', { negotiated: true, id: 0, ordered: true });
       const dataChannel = pc.createDataChannel('peerbridge-data', { negotiated: true, id: 1, ordered: true });
@@ -522,23 +624,20 @@ export default function SendFlow() {
       controlChannelRef.current = controlChannel;
       channelRef.current = dataChannel;
 
+      const relayAllowed = readSettings().allowRelayFallback;
       connectionTimeoutRef.current = setTimeout(() => {
-        if (stateRef.current === 'connecting') {
-          const relayEnabled = readSettings().allowRelayFallback;
+        if (stateRef.current !== 'connecting' || directConnectedRef.current) return;
+        if (relayAllowed) {
+          // Direct path is blocked (different networks / no TURN): switch
+          // to the encrypted relay instead of failing after 90 seconds.
+          void startRelayFallback('Direct connection timed out');
+        } else {
           cleanupConnection();
           setState('failed');
-          setError('WebRTC peer connection timed out after 90 seconds.');
-          setErrorReasons(
-            relayEnabled
-              ? [
-                  'Cross-network connections need a reachable TURN server when direct connectivity is blocked',
-                  'Configure TURN_URLS and TURN_SECRET, or static NEXT_PUBLIC_TURN_* credentials',
-                  'Check whether the TURN server allows UDP and TCP/TLS traffic'
-                ]
-              : isRelayDisabledErrorReasons()
-          );
+          setError('WebRTC peer connection timed out.');
+          setErrorReasons(isRelayDisabledErrorReasons());
         }
-      }, 90_000);
+      }, relayAllowed ? 15_000 : 90_000);
 
       pc.onicecandidate = (event) => {
         if (!event.candidate) return;
@@ -623,20 +722,17 @@ export default function SendFlow() {
             });
         }
         if (status === 'failed') {
-          setPeerStatus('Connection interrupted');
-          if (stateRef.current === 'transferring' || stateRef.current === 'waiting-for-sender-approval' || stateRef.current === 'connecting') {
-            const relayEnabled = readSettings().allowRelayFallback;
-            cleanupConnection();
-            setState('failed');
-            setError('The WebRTC connection was interrupted.');
-            setErrorReasons(
-              relayEnabled
-                ? [
-                    'The direct network path failed and the TURN relay may be unavailable',
-                    'Configure a reachable TURN server with TURN_URLS and TURN_SECRET, or static NEXT_PUBLIC_TURN_* credentials'
-                  ]
-                : isRelayDisabledErrorReasons()
-            );
+          if (relayStartedRef.current || userCancelledRef.current) return;
+          if (stateRef.current === 'transferring' || stateRef.current === 'connecting') {
+            if (readSettings().allowRelayFallback) {
+              setPeerStatus('Network changed — switching to encrypted relay fallback...');
+              void startRelayFallback('WebRTC connection failed');
+            } else {
+              cleanupConnection();
+              setState('failed');
+              setError('The WebRTC connection was interrupted.');
+              setErrorReasons(isRelayDisabledErrorReasons());
+            }
           }
         }
       };
@@ -648,6 +744,7 @@ export default function SendFlow() {
           dataChannel.readyState !== 'open'
         ) return;
         ecdhInitiatedRef.current = true;
+        directConnectedRef.current = true;
         if (connectionTimeoutRef.current) clearTimeout(connectionTimeoutRef.current);
         setPrepProgress(55);
 
@@ -678,7 +775,15 @@ export default function SendFlow() {
       };
 
       const handleChannelClose = () => {
-        if (stateRef.current !== 'completed' && !cancelledRef.current) {
+        if (stateRef.current === 'completed' || userCancelledRef.current || relayStartedRef.current) return;
+        if (
+          (stateRef.current === 'transferring' || stateRef.current === 'connecting') &&
+          readSettings().allowRelayFallback
+        ) {
+          void startRelayFallback('Transfer channel closed');
+          return;
+        }
+        if (!cancelledRef.current) {
           cleanupConnection();
           updateState('failed');
           setPeerStatus('Transfer channel closed');
@@ -689,7 +794,14 @@ export default function SendFlow() {
       dataChannel.onclose = handleChannelClose;
 
       const handleChannelError = () => {
-        if (stateRef.current === 'completed' || cancelledRef.current) return;
+        if (stateRef.current === 'completed' || userCancelledRef.current || relayStartedRef.current) return;
+        if (
+          (stateRef.current === 'transferring' || stateRef.current === 'connecting') &&
+          readSettings().allowRelayFallback
+        ) {
+          void startRelayFallback('Transfer channel error');
+          return;
+        }
         cleanupConnection();
         updateState('failed');
         setError('The peer-to-peer data channel reported an error.');
@@ -738,6 +850,317 @@ export default function SendFlow() {
         );
       }
     }
+  }
+
+  /**
+   * Encrypted relay fallback: used when direct WebRTC cannot connect
+   * (different networks, no TURN) or fails mid-transfer (network change).
+   * File pieces stay AES-256-GCM encrypted end to end; the server stores
+   * only ciphertext, deleted as the receiver acknowledges each piece.
+   */
+  async function startRelayFallback(reason: string) {
+    if (relayStartedRef.current || userCancelledRef.current) return;
+    if (stateRef.current === 'completed') return;
+    relayStartedRef.current = true;
+    cancelledRef.current = false;
+    if (connectionTimeoutRef.current) clearTimeout(connectionTimeoutRef.current);
+    stopStatusPollRef.current?.();
+    stopStatusPollRef.current = null;
+    stopPollRef.current?.();
+    stopPollRef.current = null;
+    for (const stream of parallelStreamsRef.current) {
+      try { stream.channel.close(); } catch {}
+      try { stream.pc.close(); } catch {}
+    }
+    parallelStreamsRef.current = [];
+    try { channelRef.current?.close(); } catch {}
+    try { controlChannelRef.current?.close(); } catch {}
+    try { pcRef.current?.close(); } catch {}
+    channelRef.current = null;
+    controlChannelRef.current = null;
+    pcRef.current = null;
+    setIceRoute('server-relay');
+    setActiveStreams(1);
+    updateState('connecting');
+    setPeerStatus('Direct connection unavailable — switching to encrypted relay fallback...');
+    console.info('[ShareBridge] Relay fallback:', reason);
+    try {
+      await runRelaySend();
+    } catch (cause) {
+      if (userCancelledRef.current) return;
+      relayStartedRef.current = false;
+      cleanupConnection();
+      updateState('failed');
+      setPeerStatus('Relay transfer interrupted');
+      setError(cause instanceof Error ? cause.message : 'Relay transfer failed.');
+      setErrorReasons([
+        'Keep both devices online and retry — acknowledged pieces are not resent',
+        'Check that the receiver still has the transfer open'
+      ]);
+    }
+  }
+
+  async function runRelaySend() {
+    const sessionKey = sessionIdRef.current || code;
+    const credentials: RelayCredentials = {
+      code: sessionKey,
+      role: 'sender',
+      token: sessionTokenRef.current
+    };
+    const isCancelled = () => userCancelledRef.current;
+    if (!workerBridgeRef.current) workerBridgeRef.current = new TransferWorkerBridge();
+    const workerBridge = workerBridgeRef.current;
+
+    if (!ecdhPairRef.current) {
+      ecdhPairRef.current = await generateEcdhKeyPair();
+    }
+    const pubJwk = await exportPublicKeyJwk(ecdhPairRef.current.publicKey);
+    const identity = localIdentityRef.current;
+    const signature = identity
+      ? await signDeviceChallenge(identity.ecdsaPrivateKey, JSON.stringify(pubJwk)).catch(() => undefined)
+      : undefined;
+    const manifestFiles = getActiveManifestFiles();
+
+    const offered = await withRelayRetry(
+      () =>
+        relayOffer(credentials, pubJwk, manifestFiles, {
+          deviceId: identity?.deviceId,
+          deviceName: identity?.deviceName,
+          ecdsaPublicKey: identity?.ecdsaPublicKeyJwk,
+          signature
+        }),
+      {
+        isCancelled,
+        onRetry: () => setPeerStatus('Reconnecting to relay...')
+      }
+    );
+
+    let relay = offered.relay;
+    const acceptDeadline = Date.now() + 5 * 60_000;
+    while (!relay?.receiverPublicKey) {
+      if (isCancelled()) throw new Error('Transfer cancelled.');
+      if (relay?.status === 'cancelled') throw new Error('Receiver cancelled the transfer.');
+      if (Date.now() > acceptDeadline) {
+        throw new Error('Receiver did not accept the relay connection. Ask them to keep the receive page open and retry.');
+      }
+      await sleep(700);
+      const result = await withRelayRetry(() => relayState(credentials), {
+        isCancelled,
+        onRetry: () => setPeerStatus('Reconnecting to relay...')
+      });
+      relay = result.relay;
+      if (!relay) throw new Error('Transfer session expired before the relay connected.');
+    }
+
+    const remotePub = await importEcdhPublicKey(relay.receiverPublicKey);
+    const aesKey = await deriveSessionAesKey(
+      ecdhPairRef.current.privateKey,
+      remotePub,
+      sessionSecretRef.current || undefined
+    );
+    await workerBridge.setKey(aesKey);
+
+    if (relay.receiverIdentity?.deviceId && relay.receiverIdentity.ecdsaPublicKey && relay.receiverIdentity.signature) {
+      const valid = await verifyDeviceChallenge(
+        relay.receiverIdentity.ecdsaPublicKey,
+        relay.receiverIdentity.signature,
+        JSON.stringify(relay.receiverPublicKey)
+      ).catch(() => false);
+      if (valid) {
+        setRemotePeerDevice({
+          deviceId: relay.receiverIdentity.deviceId,
+          deviceName: relay.receiverIdentity.deviceName || 'Peer Browser',
+          fingerprint: relay.receiverIdentity.deviceId.slice(0, 16).toUpperCase(),
+          ecdhPublicKeyJwk: relay.receiverPublicKey,
+          ecdsaPublicKeyJwk: relay.receiverIdentity.ecdsaPublicKey,
+          pairedAt: Date.now(),
+          lastSeenAt: Date.now()
+        });
+      }
+    }
+
+    const resumeOffsets = relay.resumeOffsets || {};
+    updateState('transferring');
+    setPeerStatus('Relay fallback · connected — sending encrypted pieces');
+    transferStartedAtRef.current = Date.now();
+
+    let seq = 0;
+    let ackedSeq = relay.ackedSeq ?? -1;
+    let chunkSize = RELAY_INITIAL_CHUNK_BYTES;
+    const filesToSend = streamAsZip
+      ? [{ file: new File([], manifestFiles[0].name, { type: 'application/zip' }), meta: manifestFiles[0] }]
+      : selected;
+    const relayTotal = filesToSend.reduce((sum, item) => sum + item.meta.rawFileSize, 0);
+    let relaySent = filesToSend.reduce(
+      (sum, item) => sum + Math.min(item.meta.rawFileSize, resumeOffsets[item.meta.id] ?? 0),
+      0
+    );
+    setSentBytes(relaySent);
+    const relayStartedAt = performance.now();
+    const reportRelayProgress = () => {
+      const elapsed = Math.max((performance.now() - relayStartedAt) / 1000, 0.001);
+      const currentSpeed = relaySent / elapsed;
+      setSentBytes(Math.min(relaySent, relayTotal));
+      setSpeed(currentSpeed);
+      setEta(currentSpeed > 0 ? Math.max(0, (relayTotal - relaySent) / currentSpeed) : 0);
+    };
+
+    const refreshAcked = async () => {
+      const result = await withRelayRetry(() => relayState(credentials), {
+        isCancelled,
+        onRetry: () => setPeerStatus('Network interrupted — reconnecting relay...')
+      });
+      if (!result.relay) throw new Error('Transfer session expired during relay transfer.');
+      if (result.relay.status === 'cancelled') throw new Error('Receiver cancelled the transfer.');
+      ackedSeq = Math.max(ackedSeq, result.relay.ackedSeq);
+      return result.relay;
+    };
+
+    const putItem = async (item: { kind: 'chunk'; data: string } | { kind: 'event'; event: RelayEvent }) => {
+      const itemSeq = seq;
+      for (;;) {
+        if (isCancelled()) throw new Error('Transfer cancelled.');
+        while (itemSeq - ackedSeq > RELAY_WINDOW) {
+          await sleep(400);
+          await refreshAcked();
+        }
+        const putStarted = performance.now();
+        try {
+          const result = await withRelayRetry(
+            () => relayRequest(credentials, 'put', { seq: itemSeq, item }, 60_000),
+            {
+              isCancelled,
+              onRetry: () => setPeerStatus('Network interrupted — reconnecting relay...')
+            }
+          );
+          if (typeof result.ackedSeq === 'number') ackedSeq = Math.max(ackedSeq, result.ackedSeq);
+          if (item.kind === 'chunk') {
+            chunkSize = adaptRelayChunkSize(chunkSize, performance.now() - putStarted);
+            setPeerStatus('Relay fallback · connected — sending encrypted pieces');
+          }
+          break;
+        } catch (err) {
+          if (err instanceof RelayRequestError && err.code === 'RELAY_WINDOW') {
+            if (err.relay) ackedSeq = Math.max(ackedSeq, err.relay.ackedSeq);
+            await sleep(400);
+            await refreshAcked();
+            continue;
+          }
+          throw err;
+        }
+      }
+      seq += 1;
+    };
+
+    for (let fileIndex = 0; fileIndex < filesToSend.length; fileIndex += 1) {
+      const item = filesToSend[fileIndex];
+      if (isCancelled()) throw new Error('Transfer cancelled.');
+      setActiveFileName(item.meta.name);
+      const startOffset = item.meta.isStreamedZip
+        ? 0
+        : Math.max(0, Math.min(item.meta.rawFileSize, resumeOffsets[item.meta.id] ?? 0));
+      await putItem({
+        kind: 'event',
+        event: {
+          kind: 'file-start',
+          file: item.meta,
+          rawFileSize: item.meta.rawFileSize,
+          isCompressed: isCompressibleFile(item.meta.name),
+          startOffset
+        }
+      });
+
+      let finalBytes = item.meta.rawFileSize;
+      if (item.meta.isStreamedZip) {
+        let zipOffset = 0;
+        let zipSeq = 0;
+        finalBytes = await streamFilesAsZip({
+          files: selected.map((entry) => entry.file),
+          isCancelled,
+          onChunk: async (chunk) => {
+            const copy = new ArrayBuffer(chunk.byteLength);
+            new Uint8Array(copy).set(chunk);
+            const packed = await workerBridge.packRawBuffer({
+              buffer: copy,
+              fileIndex,
+              offset: zipOffset,
+              streamId: 0,
+              chunkSeq: zipSeq++,
+              compress: false
+            });
+            await putItem({ kind: 'chunk', data: arrayBufferToBase64(packed.frame) });
+            zipOffset += chunk.byteLength;
+            relaySent = zipOffset;
+            reportRelayProgress();
+          }
+        });
+      } else {
+        let offset = startOffset;
+        let chunkSeq = 0;
+        const compressible = isCompressibleFile(item.meta.name);
+        while (offset < item.file.size) {
+          if (isCancelled()) throw new Error('Transfer cancelled.');
+          const end = Math.min(offset + chunkSize, item.file.size);
+          const packed = await workerBridge.packFileSlice({
+            file: item.file,
+            fileIndex,
+            offset,
+            end,
+            streamId: 0,
+            chunkSeq: chunkSeq++,
+            compress: compressible
+          });
+          await putItem({ kind: 'chunk', data: arrayBufferToBase64(packed.frame) });
+          relaySent += end - offset;
+          offset = end;
+          reportRelayProgress();
+        }
+      }
+
+      let fileSha256: string | undefined;
+      if (!item.meta.isStreamedZip && item.file.size <= 64 * 1024 * 1024) {
+        fileSha256 = await sha256Hex(new Uint8Array(await item.file.arrayBuffer())).catch(() => undefined);
+      }
+      await putItem({
+        kind: 'event',
+        event: { kind: 'file-end', fileId: item.meta.id, finalBytes, sha256: fileSha256 }
+      });
+    }
+
+    await putItem({ kind: 'event', event: { kind: 'all-complete' } });
+    const finalSeq = seq - 1;
+    setPeerStatus('Relay fallback · waiting for receiver to verify files...');
+    const ackDeadline = Date.now() + 10 * 60_000;
+    while (ackedSeq < finalSeq) {
+      if (isCancelled()) throw new Error('Transfer cancelled.');
+      if (Date.now() > ackDeadline) {
+        throw new Error('Receiver did not confirm the completed relay transfer.');
+      }
+      await sleep(600);
+      try {
+        const current = await refreshAcked();
+        if (current.status === 'complete') break;
+      } catch (err) {
+        // Receiver purges the session right after acknowledging completion;
+        // a vanished session at this point means it finished.
+        if (err instanceof Error && err.message.includes('expired')) break;
+        throw err;
+      }
+    }
+
+    recordTransferHistory('sent', manifestFiles, Date.now() - transferStartedAtRef.current);
+    updateState('completed');
+    setPeerStatus('All files transferred successfully via encrypted relay fallback');
+    setSentBytes(relayTotal);
+    setEta(0);
+    clearSessionSnapshot(SENDER_STORAGE_KEY);
+    void fetch('/api/session/release', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: sessionKey, token: sessionTokenRef.current, purge: true })
+    }).catch(() => undefined);
+    setToast({ id: Date.now().toString(), type: 'success', text: 'All files sent successfully.' });
+    setIsApproving(false);
   }
 
   async function handleSenderControlMessage(controlChannel: RTCDataChannel, raw: string) {
@@ -827,6 +1250,7 @@ export default function SendFlow() {
       }
 
       if (message.kind === 'manifest-ready') {
+        if (relayStartedRef.current) return;
         if (message.resumeOffsets) {
           Object.assign(resumeOffsetsRef.current, message.resumeOffsets);
         }
@@ -912,7 +1336,7 @@ export default function SendFlow() {
         pc,
         ackedRef,
         savedRef,
-        workerBridge: workerBridgeRef.current ?? undefined,
+        workerBridge: (workerBridgeRef.current ??= new TransferWorkerBridge()),
         resumeOffsets: resumeOffsetsRef.current,
         parallelStreams: parallelStreamsRef.current,
         zipSourceFiles: streamAsZip ? selected.map((s) => s.file) : undefined,
@@ -950,6 +1374,13 @@ export default function SendFlow() {
       }).catch(() => undefined);
       setToast({ id: Date.now().toString(), type: 'success', text: 'All files sent successfully.' });
     } catch (cause) {
+      if (!userCancelledRef.current && !relayStartedRef.current && readSettings().allowRelayFallback) {
+        // Mid-transfer network change / channel failure: resume through the
+        // encrypted relay from the receiver's acknowledged offsets.
+        sendingRef.current = false;
+        void startRelayFallback(cause instanceof Error ? cause.message : 'Direct transfer failed');
+        return;
+      }
       if (!cancelledRef.current) {
         cleanupConnection();
         setState('failed');
@@ -957,7 +1388,7 @@ export default function SendFlow() {
       }
     } finally {
       sendingRef.current = false;
-      setIsApproving(false);
+      if (!relayStartedRef.current) setIsApproving(false);
     }
   }
 
@@ -970,6 +1401,23 @@ export default function SendFlow() {
   }
 
   function resetToStart() {
+    userCancelledRef.current = true;
+    const sessionKey = sessionIdRef.current || code;
+    if (sessionKey && sessionTokenRef.current && stateRef.current !== 'completed') {
+      void fetch('/api/session/release', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: sessionKey, token: sessionTokenRef.current, purge: true })
+      }).catch(() => undefined);
+    }
+    if (relayStartedRef.current && sessionKey && sessionTokenRef.current) {
+      void relayRequest(
+        { code: sessionKey, role: 'sender', token: sessionTokenRef.current },
+        'cancel'
+      ).catch(() => undefined);
+    }
+    relayStartedRef.current = false;
+    setFilesMissing(false);
     cleanupConnection();
     if (typeof window !== 'undefined') {
       clearSessionSnapshot(SENDER_STORAGE_KEY);
@@ -1165,6 +1613,12 @@ export default function SendFlow() {
             />
             <FileMetadata files={selected} totalBytes={totalBytes} sendMode={sendMode} />
             <FilePreview files={selected} readOnly />
+            {filesMissing && (
+              <div className="actionRow">
+                <p>Session restored. Re-select the same files so this code can continue.</p>
+                <FileUploader onFilesSelected={addFiles} buttonText="Re-select Same Files" allowFolder />
+              </div>
+            )}
             <div className="actionRow">
               <button type="button" className="button buttonGhost" onClick={resetToStart}>
                 Cancel Session
@@ -1177,6 +1631,12 @@ export default function SendFlow() {
           <div className="senderStepBox approvalCard">
             <h3>Receiver Connected</h3>
             <p>A receiver device joined session <strong className="mono">{code}</strong>. Approve to start ECDH key exchange and encrypted streaming.</p>
+            {filesMissing && (
+              <div className="actionRow">
+                <p>Session restored. Re-select the same files before approving.</p>
+                <FileUploader onFilesSelected={addFiles} buttonText="Re-select Same Files" allowFolder />
+              </div>
+            )}
             <FileMetadata files={selected} totalBytes={totalBytes} sendMode={sendMode} />
             <FilePreview files={selected} readOnly />
 
@@ -1202,7 +1662,7 @@ export default function SendFlow() {
                 type="button"
                 className="button buttonPrimary"
                 onClick={() => void approveReceiver()}
-                disabled={isApproving}
+                disabled={isApproving || filesMissing}
               >
                 {isApproving ? (
                   <>
@@ -1226,7 +1686,7 @@ export default function SendFlow() {
         {state === 'connecting' && (
           <div className="senderStepBox connectingCard">
             <div className="spinner" aria-hidden="true" />
-            <h3>Negotiating WebRTC &amp; ECDH Keys...</h3>
+            <h3>{iceRoute === 'server-relay' ? 'Connecting via encrypted relay fallback...' : 'Negotiating WebRTC & ECDH Keys...'}</h3>
             <p>{peerStatus}</p>
           </div>
         )}
@@ -1247,7 +1707,14 @@ export default function SendFlow() {
             />
             <div className="actionRow">
               <button type="button" className="button buttonGhost" onClick={() => {
-                if (controlChannelRef.current?.readyState === 'open') {
+                userCancelledRef.current = true;
+                if (relayStartedRef.current) {
+                  void relayRequest(
+                    { code: sessionIdRef.current || code, role: 'sender', token: sessionTokenRef.current },
+                    'cancel'
+                  ).catch(() => undefined);
+                  relayStartedRef.current = false;
+                } else if (controlChannelRef.current?.readyState === 'open') {
                   sendControl(controlChannelRef.current, { kind: 'cancel' });
                 }
                 cleanupConnection();
@@ -1266,7 +1733,7 @@ export default function SendFlow() {
               <IconCheck width={28} height={28} />
             </div>
             <h3>Transfer Complete</h3>
-            <p>All files were encrypted with AES-256-GCM and delivered directly to the receiver. Signaling keys have been purged.</p>
+            <p>{iceRoute === 'server-relay' ? 'All files were encrypted with AES-256-GCM and delivered through the relay fallback; relay pieces were deleted as they were acknowledged.' : 'All files were encrypted with AES-256-GCM and delivered directly to the receiver.'} Session keys have been purged.</p>
 
             {remotePeerDevice && !pairSaved && (
               <div className="pairPromptRow">

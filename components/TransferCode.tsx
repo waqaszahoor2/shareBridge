@@ -29,17 +29,28 @@ export default function TransferCode({ code, sessionSecret, secondsLeft, onCopyS
   const joinToken = sessionSecret || rawCode;
   const deepLink = origin ? buildReceiverDeepLink(origin, joinToken) : '';
 
-  const minutes = Math.floor(secondsLeft / 60);
-  const seconds = secondsLeft % 60;
+  const safeSecondsLeft = Math.max(0, secondsLeft);
+  const minutes = Math.floor(safeSecondsLeft / 60);
+  const seconds = safeSecondsLeft % 60;
   const timeString = `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
 
-  function copyValue(value: string, type: 'code' | 'link', label: string) {
+  async function copyValue(value: string, type: 'code' | 'link', label: string) {
     if (!value) return;
-    navigator.clipboard.writeText(value).then(() => {
-      setCopiedType(type);
-      onCopySuccess?.(label);
-      setTimeout(() => setCopiedType(null), 2500);
-    });
+    try {
+      await navigator.clipboard.writeText(value);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = value;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      try { document.execCommand('copy'); } catch {}
+      textarea.remove();
+    }
+    setCopiedType(type);
+    onCopySuccess?.(label);
+    setTimeout(() => setCopiedType(null), 2500);
   }
 
   return (

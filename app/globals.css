@@ -1338,11 +1338,6 @@ a {
   color: var(--text-secondary);
 }
 
-.offlineQrWrap {
-  display: flex;
-  justify-content: center;
-  padding: 8px 0;
-}
 
 /* JOIN FORM */
 .joinForm {

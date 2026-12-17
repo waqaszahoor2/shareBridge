@@ -15,18 +15,24 @@ const DEFAULT_STUN_SERVERS: RTCIceServer = {
 
 const ICE_CREDENTIAL_TIMEOUT_MS = 5_000;
 const ICE_SERVER_CACHE_MS = 5 * 60_000;
-let iceServersCache: { expiresAt: number; promise: Promise<RTCIceServer[]> } | null = null;
+let iceServersCache: { key: string; expiresAt: number; promise: Promise<RTCIceServer[]> } | null = null;
+
+export type IceServerAuth = { code: string; role: 'sender' | 'receiver'; token: string };
 
 function isRelayServer(server: RTCIceServer): boolean {
   const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
   return urls.some((u) => /^turns?:/i.test(u));
 }
 
-export async function fetchIceServers(): Promise<RTCIceServer[]> {
+export async function fetchIceServers(auth?: IceServerAuth): Promise<RTCIceServer[]> {
+  if (!auth) return buildIceServersSync();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), ICE_CREDENTIAL_TIMEOUT_MS);
   try {
     const res = await fetch('/api/turn-credentials', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(auth),
       cache: 'no-store',
       signal: controller.signal
     });
@@ -55,19 +61,20 @@ export async function fetchIceServers(): Promise<RTCIceServer[]> {
   return buildIceServersSync();
 }
 
-function getIceServers(): Promise<RTCIceServer[]> {
-  if (!iceServersCache || iceServersCache.expiresAt <= Date.now()) {
+function getIceServers(auth?: IceServerAuth): Promise<RTCIceServer[]> {
+  const key = auth ? `${auth.code}:${auth.role}` : 'anonymous';
+  if (!iceServersCache || iceServersCache.key !== key || iceServersCache.expiresAt <= Date.now()) {
     iceServersCache = {
+      key,
       expiresAt: Date.now() + ICE_SERVER_CACHE_MS,
-      promise: fetchIceServers()
+      promise: fetchIceServers(auth)
     };
   }
   return iceServersCache.promise;
 }
 
-export function prefetchIceServers() {
-  void getIceServers();
-}
+/** TURN credentials need session auth, so there is nothing to prefetch. */
+export function prefetchIceServers() {}
 
 function mergeIceServers(servers: RTCIceServer[]): RTCIceServer[] {
   const seen = new Set<string>();
@@ -115,10 +122,10 @@ export async function getIceRoute(pc: RTCPeerConnection): Promise<IceRouteType> 
   return 'unknown';
 }
 
-export async function createPeerConnection(options: { forceTurn?: boolean; allowRelayFallback?: boolean } = {}) {
+export async function createPeerConnection(options: { forceTurn?: boolean; allowRelayFallback?: boolean; auth?: IceServerAuth } = {}) {
   const settings = readSettings();
   const allowRelay = options.allowRelayFallback ?? settings.allowRelayFallback;
-  const allIceServers = await getIceServers();
+  const allIceServers = await getIceServers(options.auth);
   const iceServers = allowRelay ? allIceServers : allIceServers.filter((s) => !isRelayServer(s));
   const forceTurn = allowRelay && (options.forceTurn ?? process.env.NEXT_PUBLIC_FORCE_TURN === 'true');
 
@@ -142,7 +149,7 @@ export function isRelayDisabledErrorReasons(): string[] {
   return [
     'Relay fallback is disabled in Settings ("Allow Relay Fallback" is OFF)',
     'Symmetric NAT or a strict corporate firewall may be blocking direct P2P hole-punching',
-    'Enable "Allow Relay Fallback" in Settings to route encrypted packets via TURN relay'
+    'Enable "Allow Relay Fallback" in Settings to route encrypted packets via a relay'
   ];
 }
 
