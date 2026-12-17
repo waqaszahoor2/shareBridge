@@ -957,3 +957,36 @@ test('hotspot route, component and pairing module are gone with no nav reference
   const sw = await readFile(new URL('../public/sw.js', import.meta.url), 'utf8');
   assert.ok(sw.includes('unregister'));
 });
+
+
+// Test 48: frontend copy hides backend/connection internals
+test('visible frontend copy contains no backend or connection internals', async () => {
+  const { readdir } = await import('node:fs/promises');
+  const banned = /WebRTC|TURN Relay|Relay Fallback|Direct P2P|Direct LAN|ECDH|AES-256|SHA-256|OPFS|Redis|Upstash|zero-knowledge|fflate|signaling service|ICE candidate|ICE restart/i;
+  const files = [];
+  for (const dir of ['../app', '../components']) {
+    for (const entry of await readdir(new URL(dir, import.meta.url), { recursive: true })) {
+      if (String(entry).endsWith('.tsx')) files.push(`${dir}/${entry}`);
+    }
+  }
+  assert.ok(files.length > 10);
+  for (const file of files) {
+    const raw = await readFile(new URL(file, import.meta.url), 'utf8');
+    const text = raw.split('\n').filter((line) => !line.includes('console.')).join('\n');
+    // String literals that read as user copy (contain a space); code-like
+    // literals such as protocol kinds, storage keys and import paths are internal.
+    for (const match of text.matchAll(/'([^'\n]*)'|"([^"\n]*)"|`([^`\n]*)`/g)) {
+      const literal = match[1] ?? match[2] ?? match[3] ?? '';
+      if (!literal.includes(' ')) continue;
+      assert.ok(!banned.test(literal), `${file} visible copy leaks internals: ${literal}`);
+    }
+    // JSX text nodes.
+    for (const match of text.matchAll(/>([^<>{}]+)</g)) {
+      const node = match[1].trim();
+      if (!node.includes(' ') || /[;=()]/.test(node)) continue;
+      assert.ok(!banned.test(node), `${file} JSX text leaks internals: ${node}`);
+    }
+  }
+  const badge = await readFile(new URL('../components/ConnectionPathBadge.tsx', import.meta.url), 'utf8');
+  assert.ok(badge.includes('return null'), 'connection badge must not render route/crypto chips');
+});

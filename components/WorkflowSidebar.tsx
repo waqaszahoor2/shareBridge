@@ -39,7 +39,7 @@ export default function WorkflowSidebar({ active }: WorkflowSidebarProps) {
       </nav>
       <div className="workflowPrivacyNote">
         <IconLock />
-        <p><strong>Zero-knowledge E2EE</strong>Files stream via WebRTC, or encrypted relay fallback, with AES-256-GCM.</p>
+        <p><strong>Private and secure</strong>Works across networks.</p>
       </div>
     </aside>
   );

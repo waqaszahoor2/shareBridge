@@ -60,8 +60,8 @@ export default function ThemeSettings() {
     saveSettings({ allowRelayFallback: nextValue, deviceName });
     setNotice(
       nextValue
-        ? 'Relay fallback enabled. A TURN relay or the encrypted server relay will assist when networks block direct P2P.'
-        : 'Relay fallback disabled. Connections will strictly attempt direct LAN/P2P paths only.'
+        ? 'Backup connection on.'
+        : 'Backup connection off. Some networks may not connect.'
     );
   }
 
@@ -88,7 +88,7 @@ export default function ThemeSettings() {
     <main className="shell utilityPage">
       <header className="utilityHeader">
         <h1>Settings</h1>
-        <p>Configure relay fallback policy, paired device identity, and interface appearance.</p>
+        <p>Connection, saved devices, and appearance.</p>
       </header>
 
       {notice && <p className="utilityNotice" role="status">{notice}</p>}
@@ -99,18 +99,18 @@ export default function ThemeSettings() {
             <IconLock />
           </span>
           <div>
-            <h2>Network &amp; Relay Fallback</h2>
-            <p>Control whether transfers may fall back to an encrypted relay when direct P2P is blocked.</p>
+            <h2>Connection</h2>
+            <p>Keep this on so transfers work on different networks.</p>
           </div>
         </div>
 
         <label className="settingsToggleRow" htmlFor="allowRelayToggle">
           <div>
-            <strong>Allow Relay Fallback</strong>
+            <strong>Use backup connection when direct connection fails</strong>
             <small>
               {allowRelayFallback
-                ? 'Enabled (Recommended). Direct LAN/P2P is always tried first; an encrypted relay is used only if a direct connection cannot be established.'
-                : 'Disabled. All relay paths are blocked. Different networks or strict firewalls may prevent connection.'}
+                ? 'On (recommended). Helps when devices are on different networks.'
+                : 'Off. Different networks may not connect.'}
             </small>
           </div>
           <input
@@ -125,7 +125,7 @@ export default function ThemeSettings() {
 
         {!allowRelayFallback && (
           <div className="relayWarningBanner" role="note">
-            <strong>Direct-only mode active:</strong> If the remote peer is behind a symmetric NAT or strict firewall, transfer setup will fail instead of falling back to an encrypted relay.
+            <strong>Backup connection is off:</strong> Devices on different networks may not be able to connect.
           </div>
         )}
       </section>
@@ -136,8 +136,8 @@ export default function ThemeSettings() {
             <IconDevices />
           </span>
           <div>
-            <h2>Device Identity &amp; Paired Browsers</h2>
-            <p>Non-extractable P-256 device keys are stored in IndexedDB for 1-click transfers.</p>
+            <h2>Saved Devices</h2>
+            <p>Saved devices can connect faster next time.</p>
           </div>
         </div>
 
@@ -148,29 +148,24 @@ export default function ThemeSettings() {
               className="textField"
               value={deviceName}
               onChange={(e) => setDeviceName(e.target.value)}
-              placeholder="My Browser Device"
+              placeholder="My device"
               aria-label="Local device name"
             />
             <button type="button" className="button buttonSecondary buttonSmall" onClick={() => void handleSaveDeviceName()}>
               Save Name
             </button>
           </div>
-          {identity && (
-            <p className="identityFingerprint mono">
-              Fingerprint: {identity.fingerprint}
-            </p>
-          )}
         </div>
 
         {pairedDevices.length === 0 ? (
-          <p className="mutedText">No paired browsers yet. Complete a transfer or click &ldquo;Trust Device&rdquo; during a session to skip codes in the future.</p>
+          <p className="mutedText">No saved devices yet.</p>
         ) : (
           <ul className="pairedList">
             {pairedDevices.map((dev) => (
               <li key={dev.deviceId} className="pairedRow">
                 <div>
                   <strong>{dev.deviceName}</strong>
-                  <span className="mono">{dev.fingerprint}</span>
+                  
                 </div>
                 <button
                   type="button"

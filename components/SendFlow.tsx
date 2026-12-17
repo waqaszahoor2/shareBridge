@@ -169,7 +169,7 @@ export default function SendFlow() {
         setState('expired');
         setPeerStatus('Transfer code expired');
         setError('Transfer code expired before receiver connected.');
-        setErrorReasons(['Code TTL reached (10 minutes)', 'Please generate a new code']);
+        setErrorReasons(['Codes are valid for 10 minutes', 'Please create a new code']);
         clearSessionSnapshot(SENDER_STORAGE_KEY);
       }
     };
@@ -281,10 +281,10 @@ export default function SendFlow() {
     sessionAlreadyApprovedRef.current = ['approved', 'signaling', 'connected', 'transferring'].includes(status);
     if (status === 'pending_approval' || sessionAlreadyApprovedRef.current) {
       setState('waiting-for-sender-approval');
-      setPeerStatus('Session restored — re-select the same files, then approve');
+      setPeerStatus('Re-select the same files, then approve');
     } else {
       setState('waiting-for-receiver');
-      setPeerStatus('Session restored — re-select the same files to continue');
+      setPeerStatus('Re-select the same files to continue');
     }
     resumeSenderStatusPolling(sessionKey, parsed.token);
   }
@@ -513,7 +513,7 @@ export default function SendFlow() {
           files: fileMetas.map((f) => ({ name: f.name, size: f.size }))
         });
         await notifyPairedDevice(pairHash, encryptedInvite);
-        setPeerStatus(`Encrypted invite sent to ${targetPairedDevice.deviceName}`);
+        setPeerStatus(`Invite sent to ${targetPairedDevice.deviceName}`);
         setToast({
           id: Date.now().toString(),
           type: 'success',
@@ -538,12 +538,8 @@ export default function SendFlow() {
       cleanupConnection();
       setState('failed');
       const err = cause instanceof Error ? cause : new Error('Unable to create transfer session.');
-      setError(err.message);
-      setErrorReasons([
-        'Server unavailable or network unreachable',
-        'Redis session store error in production',
-        'Invalid file selection payload'
-      ]);
+      setError('Could not create the transfer. Please try again.');
+      setErrorReasons(['Check your internet connection and try again.']);
     }
   }
 
@@ -602,7 +598,7 @@ export default function SendFlow() {
     manifestSentRef.current = true;
     ecdhInitiatedRef.current = false;
     setPrepProgress(10);
-    setPeerStatus('Approving transfer & starting receiver stream...');
+    setPeerStatus('Connecting...');
 
     try {
       if (!sessionAlreadyApprovedRef.current) {
@@ -611,7 +607,7 @@ export default function SendFlow() {
       setPrepProgress(30);
 
       setState('connecting');
-      setPeerStatus('Connecting WebRTC peer...');
+      setPeerStatus('Connecting...');
 
       const workerBridge = new TransferWorkerBridge();
       workerBridgeRef.current = workerBridge;
@@ -630,11 +626,11 @@ export default function SendFlow() {
         if (relayAllowed) {
           // Direct path is blocked (different networks / no TURN): switch
           // to the encrypted relay instead of failing after 90 seconds.
-          void startRelayFallback('Direct connection timed out');
+          void startRelayFallback('Connection timed out');
         } else {
           cleanupConnection();
           setState('failed');
-          setError('WebRTC peer connection timed out.');
+          setError('Connection timed out. Please try again.');
           setErrorReasons(isRelayDisabledErrorReasons());
         }
       }, relayAllowed ? 15_000 : 90_000);
@@ -649,8 +645,8 @@ export default function SendFlow() {
           payload: event.candidate.toJSON()
         }).catch((cause) => {
           if (cancelledRef.current) return;
-          setError(cause instanceof Error ? cause.message : 'Could not send an ICE candidate.');
-          setErrorReasons(['WebRTC network negotiation could not reach the signaling service.']);
+          setError('Could not connect. Please try again.');
+          setErrorReasons(['Check your internet connection and try again.']);
         });
       };
 
@@ -664,7 +660,7 @@ export default function SendFlow() {
           return;
         }
         iceRestartCountRef.current += 1;
-        setPeerStatus('Network changed — restarting ICE path...');
+        setPeerStatus('Network changed — reconnecting...');
         try {
           pc.restartIce();
           const restartOffer = await pc.createOffer({ iceRestart: true });
@@ -707,30 +703,22 @@ export default function SendFlow() {
             .then((route) => {
               if (pcRef.current !== pc) return;
               setIceRoute(route);
-              setPeerStatus(
-                route === 'relay'
-                  ? 'Encrypted Relay · connected'
-                  : route === 'lan'
-                    ? 'Direct LAN · ultra fast'
-                    : route === 'direct'
-                      ? 'Direct P2P · connected'
-                      : 'Peer connected'
-              );
+              setPeerStatus('Connected');
             })
             .catch(() => {
-              if (pcRef.current === pc) setPeerStatus('Peer connected');
+              if (pcRef.current === pc) setPeerStatus('Connected');
             });
         }
         if (status === 'failed') {
           if (relayStartedRef.current || userCancelledRef.current) return;
           if (stateRef.current === 'transferring' || stateRef.current === 'connecting') {
             if (readSettings().allowRelayFallback) {
-              setPeerStatus('Network changed — switching to encrypted relay fallback...');
-              void startRelayFallback('WebRTC connection failed');
+              setPeerStatus('Network changed — reconnecting...');
+              void startRelayFallback('Connection failed');
             } else {
               cleanupConnection();
               setState('failed');
-              setError('The WebRTC connection was interrupted.');
+              setError('Connection interrupted. Please try again.');
               setErrorReasons(isRelayDisabledErrorReasons());
             }
           }
@@ -786,7 +774,7 @@ export default function SendFlow() {
         if (!cancelledRef.current) {
           cleanupConnection();
           updateState('failed');
-          setPeerStatus('Transfer channel closed');
+          setPeerStatus('Connection closed');
           setError('The connection closed before the transfer completed.');
         }
       };
@@ -804,7 +792,7 @@ export default function SendFlow() {
         }
         cleanupConnection();
         updateState('failed');
-        setError('The peer-to-peer data channel reported an error.');
+        setError('Connection interrupted. Please try again.');
       };
       controlChannel.onerror = handleChannelError;
       dataChannel.onerror = handleChannelError;
@@ -817,7 +805,7 @@ export default function SendFlow() {
             !cancelledRef.current &&
             (stateRef.current === 'connecting' || stateRef.current === 'idle')
           ) {
-            setError(pollError.message);
+            setError('Connection interrupted. Please try again.');
           }
         }
       );
@@ -826,7 +814,7 @@ export default function SendFlow() {
       await pc.setLocalDescription(offer);
       await new Promise((resolve) => setTimeout(resolve, 150));
       const initialOffer = pc.localDescription;
-      if (!initialOffer) throw new Error('Could not prepare the WebRTC offer.');
+      if (!initialOffer) throw new Error('Could not connect. Please try again.');
       await sendSignal(
         { code: sessionKey, role: 'sender', token: sessionTokenRef.current, type: 'offer', payload: initialOffer },
         30_000
@@ -842,12 +830,8 @@ export default function SendFlow() {
         cleanupConnection();
         setState('failed');
         const err = cause instanceof Error ? cause : new Error('Receiver approval failed.');
-        setError(err.message);
-        setErrorReasons(
-          'reasons' in err && Array.isArray((err as Error & { reasons?: string[] }).reasons)
-            ? (err as Error & { reasons: string[] }).reasons
-            : ['Could not approve the session or send the WebRTC offer.', 'Check the server connection and try again.']
-        );
+        setError('Could not start the transfer. Please try again.');
+        setErrorReasons(['Check your internet connection and try again.']);
       }
     }
   }
@@ -882,7 +866,7 @@ export default function SendFlow() {
     setIceRoute('server-relay');
     setActiveStreams(1);
     updateState('connecting');
-    setPeerStatus('Direct connection unavailable — switching to encrypted relay fallback...');
+    setPeerStatus('Connecting...');
     console.info('[ShareBridge] Relay fallback:', reason);
     try {
       await runRelaySend();
@@ -891,10 +875,10 @@ export default function SendFlow() {
       relayStartedRef.current = false;
       cleanupConnection();
       updateState('failed');
-      setPeerStatus('Relay transfer interrupted');
-      setError(cause instanceof Error ? cause.message : 'Relay transfer failed.');
+      setPeerStatus('Connection interrupted');
+      setError('Connection interrupted. Please try again.');
       setErrorReasons([
-        'Keep both devices online and retry — acknowledged pieces are not resent',
+        'Keep both devices online and try again',
         'Check that the receiver still has the transfer open'
       ]);
     }
@@ -931,7 +915,7 @@ export default function SendFlow() {
         }),
       {
         isCancelled,
-        onRetry: () => setPeerStatus('Reconnecting to relay...')
+        onRetry: () => setPeerStatus('Reconnecting...')
       }
     );
 
@@ -941,15 +925,15 @@ export default function SendFlow() {
       if (isCancelled()) throw new Error('Transfer cancelled.');
       if (relay?.status === 'cancelled') throw new Error('Receiver cancelled the transfer.');
       if (Date.now() > acceptDeadline) {
-        throw new Error('Receiver did not accept the relay connection. Ask them to keep the receive page open and retry.');
+        throw new Error('Receiver did not connect. Ask them to keep the receive page open and try again.');
       }
       await sleep(700);
       const result = await withRelayRetry(() => relayState(credentials), {
         isCancelled,
-        onRetry: () => setPeerStatus('Reconnecting to relay...')
+        onRetry: () => setPeerStatus('Reconnecting...')
       });
       relay = result.relay;
-      if (!relay) throw new Error('Transfer session expired before the relay connected.');
+      if (!relay) throw new Error('This transfer code has expired. Please create a new transfer.');
     }
 
     const remotePub = await importEcdhPublicKey(relay.receiverPublicKey);
@@ -969,7 +953,7 @@ export default function SendFlow() {
       if (valid) {
         setRemotePeerDevice({
           deviceId: relay.receiverIdentity.deviceId,
-          deviceName: relay.receiverIdentity.deviceName || 'Peer Browser',
+          deviceName: relay.receiverIdentity.deviceName || 'Other device',
           fingerprint: relay.receiverIdentity.deviceId.slice(0, 16).toUpperCase(),
           ecdhPublicKeyJwk: relay.receiverPublicKey,
           ecdsaPublicKeyJwk: relay.receiverIdentity.ecdsaPublicKey,
@@ -981,7 +965,7 @@ export default function SendFlow() {
 
     const resumeOffsets = relay.resumeOffsets || {};
     updateState('transferring');
-    setPeerStatus('Relay fallback · connected — sending encrypted pieces');
+    setPeerStatus('Connected — sending...');
     transferStartedAtRef.current = Date.now();
 
     let seq = 0;
@@ -1008,9 +992,9 @@ export default function SendFlow() {
     const refreshAcked = async () => {
       const result = await withRelayRetry(() => relayState(credentials), {
         isCancelled,
-        onRetry: () => setPeerStatus('Network interrupted — reconnecting relay...')
+        onRetry: () => setPeerStatus('Network interrupted — reconnecting...')
       });
-      if (!result.relay) throw new Error('Transfer session expired during relay transfer.');
+      if (!result.relay) throw new Error('This transfer code has expired. Please create a new transfer.');
       if (result.relay.status === 'cancelled') throw new Error('Receiver cancelled the transfer.');
       ackedSeq = Math.max(ackedSeq, result.relay.ackedSeq);
       return result.relay;
@@ -1030,13 +1014,13 @@ export default function SendFlow() {
             () => relayRequest(credentials, 'put', { seq: itemSeq, item }, 60_000),
             {
               isCancelled,
-              onRetry: () => setPeerStatus('Network interrupted — reconnecting relay...')
+              onRetry: () => setPeerStatus('Network interrupted — reconnecting...')
             }
           );
           if (typeof result.ackedSeq === 'number') ackedSeq = Math.max(ackedSeq, result.ackedSeq);
           if (item.kind === 'chunk') {
             chunkSize = adaptRelayChunkSize(chunkSize, performance.now() - putStarted);
-            setPeerStatus('Relay fallback · connected — sending encrypted pieces');
+            setPeerStatus('Connected — sending...');
           }
           break;
         } catch (err) {
@@ -1129,12 +1113,12 @@ export default function SendFlow() {
 
     await putItem({ kind: 'event', event: { kind: 'all-complete' } });
     const finalSeq = seq - 1;
-    setPeerStatus('Relay fallback · waiting for receiver to verify files...');
+    setPeerStatus('Almost done...');
     const ackDeadline = Date.now() + 10 * 60_000;
     while (ackedSeq < finalSeq) {
       if (isCancelled()) throw new Error('Transfer cancelled.');
       if (Date.now() > ackDeadline) {
-        throw new Error('Receiver did not confirm the completed relay transfer.');
+        throw new Error('Receiver did not confirm. Please try again.');
       }
       await sleep(600);
       try {
@@ -1150,7 +1134,7 @@ export default function SendFlow() {
 
     recordTransferHistory('sent', manifestFiles, Date.now() - transferStartedAtRef.current);
     updateState('completed');
-    setPeerStatus('All files transferred successfully via encrypted relay fallback');
+    setPeerStatus('Transfer complete');
     setSentBytes(relayTotal);
     setEta(0);
     clearSessionSnapshot(SENDER_STORAGE_KEY);
@@ -1221,7 +1205,7 @@ export default function SendFlow() {
             const fp = message.deviceId.slice(0, 16).toUpperCase();
             setRemotePeerDevice({
               deviceId: message.deviceId,
-              deviceName: message.deviceName || 'Peer Browser',
+              deviceName: message.deviceName || 'Other device',
               fingerprint: fp,
               ecdhPublicKeyJwk: message.publicKey,
               ecdsaPublicKeyJwk: message.ecdsaPublicKey,
@@ -1262,7 +1246,7 @@ export default function SendFlow() {
         cancelledRef.current = true;
         cleanupConnection();
         updateState('failed');
-        setError(message.message || 'The receiver could not save the incoming file.');
+        setError('The receiver could not save the file.');
         setErrorReasons([
           'Check available storage on the receiving device',
           'Retry the transfer after confirming the receiver can save large files'
@@ -1301,7 +1285,7 @@ export default function SendFlow() {
     } catch {}
     cleanupConnection();
     setState('declined');
-    setPeerStatus('Receiver rejected by sender');
+    setPeerStatus('Receiver declined');
   }
 
   async function startFileTransmission() {
@@ -1314,7 +1298,7 @@ export default function SendFlow() {
     if (!channel || !controlChannel || !pc || channel.readyState !== 'open' || controlChannel.readyState !== 'open') {
       sendingRef.current = false;
       setIsApproving(false);
-      setError('Transfer channels are not connected.');
+      setError('Not connected. Please try again.');
       return;
     }
 
@@ -1363,7 +1347,7 @@ export default function SendFlow() {
         Date.now() - transferStartedAtRef.current
       );
       updateState('completed');
-      setPeerStatus('All files transferred successfully');
+      setPeerStatus('Transfer complete');
       clearSessionSnapshot(SENDER_STORAGE_KEY);
 
       const sessionKey = sessionIdRef.current || code;
@@ -1378,13 +1362,13 @@ export default function SendFlow() {
         // Mid-transfer network change / channel failure: resume through the
         // encrypted relay from the receiver's acknowledged offsets.
         sendingRef.current = false;
-        void startRelayFallback(cause instanceof Error ? cause.message : 'Direct transfer failed');
+        void startRelayFallback(cause instanceof Error ? cause.message : 'Transfer failed');
         return;
       }
       if (!cancelledRef.current) {
         cleanupConnection();
         setState('failed');
-        setError(cause instanceof Error ? cause.message : 'File transfer failed.');
+        setError('Transfer failed. Please try again.');
       }
     } finally {
       sendingRef.current = false;
@@ -1463,7 +1447,7 @@ export default function SendFlow() {
             <span>Back</span>
           </Link>
           <h1>Send Files &amp; Text</h1>
-          <p className="subtitle">Select files, folders, or text snippets to generate a zero-knowledge transfer session.</p>
+          <p className="subtitle">Select files, a folder, or text to share.</p>
           <Link href="/receive" className="button buttonGhost buttonSmall transferModeSwitch">
             Receive instead
           </Link>
@@ -1557,7 +1541,7 @@ export default function SendFlow() {
                       onChange={(e) => setStreamAsZip(e.target.checked)}
                     />
                     <IconFolder />
-                    <span>Stream as single ZIP archive (zero RAM spike)</span>
+                    <span>Send as one ZIP file</span>
                   </label>
                 )}
                 <FilePreview files={selected} onRemove={removeFile} />
@@ -1574,7 +1558,7 @@ export default function SendFlow() {
                   <div className="pairedQuickPanel">
                     <div className="pairedQuickHeader">
                       <IconDevices />
-                      <strong>Paired Devices — 1-Click Send</strong>
+                      <strong>Saved Devices</strong>
                     </div>
                     <div className="pairedQuickList">
                       {pairedDevices.map((dev) => (
@@ -1598,8 +1582,7 @@ export default function SendFlow() {
         {state === 'creating-session' && (
           <div className="senderStepBox connectingCard">
             <div className="spinner" aria-hidden="true" />
-            <h3>Deriving Zero-Knowledge Session...</h3>
-            <p>Generating 32-byte client secret and registering SHA-256 discovery hash.</p>
+            <h3>Creating your code...</h3>
           </div>
         )}
 
@@ -1615,13 +1598,13 @@ export default function SendFlow() {
             <FilePreview files={selected} readOnly />
             {filesMissing && (
               <div className="actionRow">
-                <p>Session restored. Re-select the same files so this code can continue.</p>
+                <p>Re-select the same files so this code can continue.</p>
                 <FileUploader onFilesSelected={addFiles} buttonText="Re-select Same Files" allowFolder />
               </div>
             )}
             <div className="actionRow">
               <button type="button" className="button buttonGhost" onClick={resetToStart}>
-                Cancel Session
+                Cancel
               </button>
             </div>
           </div>
@@ -1630,10 +1613,10 @@ export default function SendFlow() {
         {state === 'waiting-for-sender-approval' && (
           <div className="senderStepBox approvalCard">
             <h3>Receiver Connected</h3>
-            <p>A receiver device joined session <strong className="mono">{code}</strong>. Approve to start ECDH key exchange and encrypted streaming.</p>
+            <p>A receiver joined with code <strong className="mono">{code}</strong>. Approve to start sending.</p>
             {filesMissing && (
               <div className="actionRow">
-                <p>Session restored. Re-select the same files before approving.</p>
+                <p>Re-select the same files before approving.</p>
                 <FileUploader onFilesSelected={addFiles} buttonText="Re-select Same Files" allowFolder />
               </div>
             )}
@@ -1644,15 +1627,15 @@ export default function SendFlow() {
               <div className="prepStatusCard" role="status">
                 <div className="prepHeader">
                   <span className="spinner" aria-hidden="true" />
-                  <strong>Establishing Encrypted Channel ({prepProgress}%)...</strong>
+                  <strong>Connecting ({prepProgress}%)...</strong>
                 </div>
                 <div className="prepProgressBar">
                   <div className="prepProgressFill" style={{ width: `${prepProgress}%` }} />
                 </div>
                 <div className="prepChecklist">
                   <span>Receiver verified</span>
-                  <span>ECDH P-256 key exchange in progress</span>
-                  <span>Initializing Web Worker stream...</span>
+                  <span>Connecting securely</span>
+                  <span>Preparing files</span>
                 </div>
               </div>
             )}
@@ -1686,7 +1669,7 @@ export default function SendFlow() {
         {state === 'connecting' && (
           <div className="senderStepBox connectingCard">
             <div className="spinner" aria-hidden="true" />
-            <h3>{iceRoute === 'server-relay' ? 'Connecting via encrypted relay fallback...' : 'Negotiating WebRTC & ECDH Keys...'}</h3>
+            <h3>Connecting...</h3>
             <p>{peerStatus}</p>
           </div>
         )}
@@ -1733,7 +1716,7 @@ export default function SendFlow() {
               <IconCheck width={28} height={28} />
             </div>
             <h3>Transfer Complete</h3>
-            <p>{iceRoute === 'server-relay' ? 'All files were encrypted with AES-256-GCM and delivered through the relay fallback; relay pieces were deleted as they were acknowledged.' : 'All files were encrypted with AES-256-GCM and delivered directly to the receiver.'} Session keys have been purged.</p>
+            <p>All files were sent successfully.</p>
 
             {remotePeerDevice && !pairSaved && (
               <div className="pairPromptRow">

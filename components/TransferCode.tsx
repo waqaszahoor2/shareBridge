@@ -83,7 +83,7 @@ export default function TransferCode({ code, sessionSecret, secondsLeft, onCopyS
             <button
               type="button"
               className="button buttonSecondary buttonSmall"
-              onClick={() => copyValue(deepLink, 'link', 'Receiver deep-link copied')}
+              onClick={() => copyValue(deepLink, 'link', 'Receiver link copied')}
             >
               {copiedType === 'link' ? <IconCheck /> : <IconLink />}
               <span>{copiedType === 'link' ? 'Copied Link' : 'Copy Link'}</span>
@@ -109,7 +109,7 @@ export default function TransferCode({ code, sessionSecret, secondsLeft, onCopyS
         {showQr && (
           <div className="transferCodeQr">
             <QrCodeCanvas value={deepLink} size={160} label="Scan to receive files" />
-            <span className="qrCaption">Scan for 1-click encrypted pairing</span>
+            <span className="qrCaption">Scan to receive</span>
           </div>
         )}
       </div>

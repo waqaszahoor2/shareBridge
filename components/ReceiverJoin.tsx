@@ -28,7 +28,7 @@ export default function ReceiverJoin({ onJoin, disabled = false, loading = false
 
     const rawCandidate = showAdvancedInput && joinLinkInput.trim() ? joinLinkInput.trim() : codeDigits.trim();
     if (!rawCandidate) {
-      setValidationError('Enter a 6-digit code or paste a zero-knowledge join link.');
+      setValidationError('Enter the 6-digit code or paste the receiver link.');
       return;
     }
 
@@ -48,8 +48,8 @@ export default function ReceiverJoin({ onJoin, disabled = false, loading = false
   return (
     <form className="joinForm" onSubmit={handleSubmit} noValidate>
       <div className="joinHeader">
-        <h3>Join Transfer Session</h3>
-        <p className="joinSubtext">Enter the 6-digit code or paste a zero-knowledge receiver link.</p>
+        <h3>Join Transfer</h3>
+        <p className="joinSubtext">Enter the 6-digit code or paste the receiver link.</p>
       </div>
 
       {!showAdvancedInput ? (
@@ -62,7 +62,7 @@ export default function ReceiverJoin({ onJoin, disabled = false, loading = false
         />
       ) : (
         <div className="inputGroup">
-          <label htmlFor="zkJoinInput" className="inputLabel">Receiver Deep-Link or Join Secret</label>
+          <label htmlFor="zkJoinInput" className="inputLabel">Receiver Link</label>
           <input
             id="zkJoinInput"
             type="text"
@@ -89,7 +89,7 @@ export default function ReceiverJoin({ onJoin, disabled = false, loading = false
           }}
         >
           <IconQrCode />
-          <span>{showAdvancedInput ? 'Use 6-digit quick code' : 'Paste deep-link / zero-knowledge key'}</span>
+          <span>{showAdvancedInput ? 'Use 6-digit quick code' : 'Paste receiver link'}</span>
         </button>
       </div>
 

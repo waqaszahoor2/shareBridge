@@ -147,9 +147,8 @@ export async function createPeerConnection(options: { forceTurn?: boolean; allow
 
 export function isRelayDisabledErrorReasons(): string[] {
   return [
-    'Relay fallback is disabled in Settings ("Allow Relay Fallback" is OFF)',
-    'Symmetric NAT or a strict corporate firewall may be blocking direct P2P hole-punching',
-    'Enable "Allow Relay Fallback" in Settings to route encrypted packets via a relay'
+    'Backup connection is off in Settings',
+    'Turn on "Use backup connection" in Settings and try again'
   ];
 }
 

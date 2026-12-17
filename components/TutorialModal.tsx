@@ -111,25 +111,25 @@ export default function TutorialModal({
       badge: 'Step 01 / 04',
       Icon: IconFile,
       title: 'Select Files, Folders, or Text',
-      description: 'Drop files, select a folder to stream as ZIP, or paste text snippets. Everything is hashed and chunked in a background Web Worker.'
+      description: 'Choose files, a folder, or paste text to share.'
     },
     {
       badge: 'Step 02 / 04',
       Icon: IconQrCode,
-      title: 'Share Zero-Knowledge Code or QR',
-      description: 'Your browser generates a 32-byte secret and sends only its SHA-256 discovery hash to signaling. Share the 6-digit code, QR code, or deep-link.'
+      title: 'Share the Code or QR',
+      description: 'Share the 6-digit code, QR code, or link with the receiver.'
     },
     {
       badge: 'Step 03 / 04',
       Icon: IconLock,
-      title: 'ECDH Key Exchange & Approval',
-      description: 'Click Approve & Send once. Peers negotiate an ephemeral ECDH P-256 key and encrypt every frame with AES-256-GCM.'
+      title: 'Approve the Receiver',
+      description: 'When the receiver joins, tap Approve & Send Files.'
     },
     {
       badge: 'Step 04 / 04',
       Icon: IconCheck,
-      title: 'Direct Parallel Streaming & Resume',
-      description: 'Large files (>20 MB) stripe across parallel WebRTC channels directly to OPFS disk offsets with automatic interruption recovery.'
+      title: 'Files Are Sent',
+      description: 'Keep both devices online. If the network changes, the transfer reconnects and continues.'
     }
   ];
 

@@ -83,18 +83,18 @@ test('landing UI, Deep Slate/Cobalt tokens, relay toggle, and zero CSP violation
   const diag = await attachDiagnostics(context, page);
 
   await page.goto('/');
-  await expect(page.getByRole('heading', { name: /Share files & text directly between devices/i })).toBeVisible();
+  await expect(page.getByRole('heading', { name: /Share files & text between devices/i })).toBeVisible();
   await expect(page.getByLabel('Quick transfer workspace')).toBeVisible();
   await expect(page.getByLabel('Drop files to send')).toBeVisible();
   await expect(page.getByLabel('6-digit transfer code')).toBeVisible();
   await assertZeroCspViolations(page, diag);
 
-  // Verify Settings Allow Relay Fallback toggle persists
+  // Verify Settings backup-connection toggle persists
   await page.goto('/settings');
   const relaySwitch = page.locator('#allowRelayToggle');
   await expect(relaySwitch).toBeChecked();
   await relaySwitch.uncheck();
-  await expect(page.getByText(/Direct-only mode active/i)).toBeVisible();
+  await expect(page.getByText(/Backup connection is off/i)).toBeVisible();
 
   await page.reload();
   await expect(page.locator('#allowRelayToggle')).not.toBeChecked();

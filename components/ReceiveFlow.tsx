@@ -339,9 +339,9 @@ export default function ReceiveFlow() {
 
     const caps = checkBrowserCapabilities();
     if (!caps.supported) {
-      setError(`Your browser lacks required APIs (${caps.missing.join(', ')}).`);
+      setError('This browser is not supported.');
       setErrorReasons([
-        'Opera Mini proxy mode or restricted in-app WebViews do not support WebRTC DataChannel',
+        'This browser cannot connect. Please open the link in Chrome or Safari.',
         'Please open Share Bridge in Google Chrome, Mozilla Firefox, Microsoft Edge, or Samsung Internet'
       ]);
     }
@@ -464,7 +464,7 @@ export default function ReceiveFlow() {
       await pc.setLocalDescription(answer);
       await new Promise((resolve) => setTimeout(resolve, 150));
       const initialAnswer = pc.localDescription;
-      if (!initialAnswer) throw new Error('Could not prepare the WebRTC answer.');
+      if (!initialAnswer) throw new Error('Could not connect. Please try again.');
       await sendSignal({
         code: session.code,
         role: 'receiver',
@@ -550,7 +550,7 @@ export default function ReceiveFlow() {
     ) {
       try {
         directoryRef.current = await (window as unknown as { showDirectoryPicker: () => Promise<DirectoryHandleLike> }).showDirectoryPicker();
-        setToast({ id: Date.now().toString(), type: 'success', text: 'Save directory selected for direct disk streaming.' });
+        setToast({ id: Date.now().toString(), type: 'success', text: 'Save folder selected.' });
       } catch {}
     }
   }
@@ -560,7 +560,7 @@ export default function ReceiveFlow() {
     rtcInitiatedRef.current = true;
     userCancelledRef.current = false;
     setState('connecting');
-    setPeerStatus('Connecting WebRTC peer...');
+    setPeerStatus('Connecting...');
     startRelayWatcher(session);
 
     try {
@@ -574,12 +574,12 @@ export default function ReceiveFlow() {
         if (stateRef.current !== 'connecting' && stateRef.current !== 'joining') return;
         if (relayAllowed) {
           // Sender switches to the encrypted relay; watcher picks it up.
-          setPeerStatus('Direct connection blocked — waiting for encrypted relay fallback...');
+          setPeerStatus('Connecting...');
           relayDeadlineRef.current = Date.now() + 60_000;
         } else {
           cleanupConnection(true);
           updateState('failed');
-          setError('WebRTC peer connection timed out.');
+          setError('Connection timed out. Please try again.');
           setErrorReasons(isRelayDisabledErrorReasons());
         }
       }, relayAllowed ? 15_000 : 90_000);
@@ -594,8 +594,8 @@ export default function ReceiveFlow() {
           payload: event.candidate.toJSON()
         }).catch((cause) => {
           if (cancelledRef.current) return;
-          setError(cause instanceof Error ? cause.message : 'Could not send an ICE candidate.');
-          setErrorReasons(['WebRTC network negotiation could not reach the signaling service.']);
+          setError('Could not connect. Please try again.');
+          setErrorReasons(['Check your internet connection and try again.']);
         });
       };
 
@@ -605,7 +605,7 @@ export default function ReceiveFlow() {
           iceRestartTimerRef.current = null;
         }
         if (pc.iceConnectionState === 'disconnected') {
-          setPeerStatus('Network disrupted — preparing ICE restart...');
+          setPeerStatus('Network interrupted — reconnecting...');
           iceRestartTimerRef.current = setTimeout(() => {
             if (pcRef.current === pc && (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed')) {
               pc.restartIce();
@@ -622,16 +622,10 @@ export default function ReceiveFlow() {
             .then((route) => {
               if (pcRef.current !== pc) return;
               setIceRoute(route);
-              setPeerStatus(
-                route === 'relay'
-                  ? 'Encrypted Relay · receiving'
-                  : route === 'lan'
-                    ? 'Direct LAN · ultra fast'
-                    : 'Direct P2P · receiving'
-              );
+              setPeerStatus('Connected — receiving...');
             })
             .catch(() => {
-              if (pcRef.current === pc) setPeerStatus('Peer connected — receiving transfer stream');
+              if (pcRef.current === pc) setPeerStatus('Connected — receiving...');
             });
 
           statsIntervalRef.current = setInterval(() => {
@@ -648,17 +642,17 @@ export default function ReceiveFlow() {
           }, 2_000);
         }
         if (pc.connectionState === 'disconnected') {
-          setPeerStatus('Reconnecting peer network...');
+          setPeerStatus('Reconnecting...');
         }
         if (pc.connectionState === 'failed') {
           if (relayStartedRef.current || userCancelledRef.current || stateRef.current === 'completed') return;
           if (readSettings().allowRelayFallback) {
-            setPeerStatus('Network changed — switching to encrypted relay fallback...');
+            setPeerStatus('Network changed — reconnecting...');
             if (!relayDeadlineRef.current) relayDeadlineRef.current = Date.now() + 60_000;
           } else if (!cancelledRef.current) {
             cleanupConnection(false);
             setState('failed');
-            setError('The WebRTC connection was interrupted. OPFS progress has been checkpointed for resume.');
+            setError('Connection interrupted. Your progress is saved — please try again.');
             setErrorReasons(isRelayDisabledErrorReasons());
           }
         }
@@ -679,14 +673,14 @@ export default function ReceiveFlow() {
             !cancelledRef.current &&
             (stateRef.current === 'joining' || stateRef.current === 'connecting')
           ) {
-            setError(pollError.message);
+            setError('Connection interrupted. Please try again.');
           }
         }
       );
     } catch (cause) {
       cleanupConnection(false);
       setState('failed');
-      setError(cause instanceof Error ? cause.message : 'Failed to establish peer connection');
+      setError('Could not connect. Please try again.');
     }
   }
 
@@ -698,7 +692,7 @@ export default function ReceiveFlow() {
     setError('');
     setErrorReasons([]);
     setState('joining');
-    setPeerStatus('Connecting to session...');
+    setPeerStatus('Connecting...');
     cancelledRef.current = false;
     userCancelledRef.current = false;
     relayStartedRef.current = false;
@@ -754,7 +748,7 @@ export default function ReceiveFlow() {
       );
 
       setState('waiting-for-sender-approval');
-      setPeerStatus('Connected — waiting for sender approval');
+      setPeerStatus('Waiting for sender approval');
 
       stopStatusPollRef.current = startSessionStatusPolling(
         { code: sessionKey, role: 'receiver', token: resumeTokenRef.current },
@@ -776,16 +770,11 @@ export default function ReceiveFlow() {
       setState('failed');
       setPeerStatus('Not connected');
       const err = cause instanceof Error ? cause : new Error('Could not connect to transfer.');
-      setError(err.message);
-      if ('reasons' in err && Array.isArray((err as Error & { reasons?: string[] }).reasons)) {
-        setErrorReasons((err as Error & { reasons?: string[] }).reasons!);
-      } else {
-        setErrorReasons([
-          'The transfer code is invalid or expired (10-minute limit)',
-          'Another device has already claimed this code',
-          'Server session storage unavailable'
-        ]);
-      }
+      setError('Could not join. Check the code and try again.');
+      setErrorReasons([
+        'The code may be wrong or expired (10-minute limit)',
+        'Another device may have already used this code'
+      ]);
     }
   }
 
@@ -825,7 +814,7 @@ export default function ReceiveFlow() {
             cleanupConnection(true);
             updateState('failed');
             setPeerStatus('Not connected');
-            setError('Could not connect directly or through the relay fallback.');
+            setError('Could not connect. Please try again.');
             setErrorReasons([
               'Keep the sender page open and ask them to approve again',
               'Check both devices are online, then re-enter the code'
@@ -897,7 +886,7 @@ export default function ReceiveFlow() {
         !supportsOriginPrivateFileSystem()
       ) {
         throw new Error(
-          'This browser cannot stream large files to disk. Choose a save folder before joining, or use a browser that supports private file storage.'
+          'This browser cannot save large files. Choose a save folder before joining, or use Chrome or Safari.'
         );
       }
 
@@ -957,7 +946,7 @@ export default function ReceiveFlow() {
           }),
         {
           isCancelled: () => userCancelledRef.current,
-          onRetry: () => setPeerStatus('Reconnecting to relay...')
+          onRetry: () => setPeerStatus('Reconnecting...')
         }
       );
 
@@ -979,7 +968,7 @@ export default function ReceiveFlow() {
       setIceRoute('server-relay');
       setActiveStreams(1);
       updateState('transferring');
-      setPeerStatus('Relay fallback · connected — receiving encrypted pieces');
+      setPeerStatus('Connected — receiving...');
       await runRelayReceive(session);
     } catch (cause) {
       if (userCancelledRef.current || stateRef.current === 'completed') return;
@@ -1074,11 +1063,11 @@ export default function ReceiveFlow() {
         () => relayRequest(credentials, 'get', { afterSeq: nextSeq - 1 }, 30_000),
         {
           isCancelled,
-          onRetry: () => setPeerStatus('Network interrupted — reconnecting relay...')
+          onRetry: () => setPeerStatus('Network interrupted — reconnecting...')
         }
       );
       const relay = result.relay as RelayState | null;
-      if (!relay) throw new Error('Transfer session expired during relay transfer.');
+      if (!relay) throw new Error('This transfer code has expired. Please create a new transfer.');
       if (relay.status === 'cancelled') throw new Error('Sender cancelled the transfer.');
       const items = result.items || [];
       if (items.length === 0) {
@@ -1113,7 +1102,7 @@ export default function ReceiveFlow() {
         () => relayRequest(credentials, 'ack', { ackedSeq: nextSeq - 1, complete: completed }, 30_000),
         {
           isCancelled,
-          onRetry: () => setPeerStatus('Network interrupted — reconnecting relay...')
+          onRetry: () => setPeerStatus('Network interrupted — reconnecting...')
         }
       );
       if (completed) {
@@ -1122,9 +1111,9 @@ export default function ReceiveFlow() {
         setTotalReceived(totalBytesRef.current);
         setEta(0);
         updateState('completed');
-        setPeerStatus('Transfer completed via encrypted relay fallback');
+        setPeerStatus('Transfer complete');
         clearSessionSnapshot(STORAGE_KEY);
-        setToast({ id: Date.now().toString(), type: 'success', text: 'All files received and verified.' });
+        setToast({ id: Date.now().toString(), type: 'success', text: 'All files received.' });
         // Give the sender a moment to observe completion before purging.
         const sessionKey = sessionIdRef.current || code;
         setTimeout(() => {
@@ -1137,7 +1126,7 @@ export default function ReceiveFlow() {
         }, 3000);
         return;
       }
-      setPeerStatus('Relay fallback · connected — receiving encrypted pieces');
+      setPeerStatus('Connected — receiving...');
     }
   }
 
@@ -1158,10 +1147,10 @@ export default function ReceiveFlow() {
         stopPollRef.current = null;
       }
       setState('waiting-for-sender-approval');
-      setPeerStatus('Connected — negotiating ECDH encryption');
+      setPeerStatus('Connected');
 
       if (!sendControl(controlChannel, { kind: 'receiver-ready', receiverId: receiverIdRef.current })) {
-        failIncomingTransfer(controlChannel, dataChannel, new Error('Could not acknowledge the peer connection.'));
+        failIncomingTransfer(controlChannel, dataChannel, new Error('Connection interrupted. Please try again.'));
       }
     };
     controlChannel.onopen = sendReady;
@@ -1170,7 +1159,7 @@ export default function ReceiveFlow() {
     const handleClose = () => {
       if (stateRef.current === 'completed' || userCancelledRef.current || relayStartedRef.current) return;
       if (readSettings().allowRelayFallback && (stateRef.current === 'transferring' || stateRef.current === 'connecting' || stateRef.current === 'waiting-for-sender-approval')) {
-        setPeerStatus('Network changed — switching to encrypted relay fallback...');
+        setPeerStatus('Network changed — reconnecting...');
         if (!relayDeadlineRef.current) relayDeadlineRef.current = Date.now() + 60_000;
         return;
       }
@@ -1184,12 +1173,12 @@ export default function ReceiveFlow() {
     const handleError = () => {
       if (stateRef.current === 'completed' || userCancelledRef.current || relayStartedRef.current) return;
       if (readSettings().allowRelayFallback && (stateRef.current === 'transferring' || stateRef.current === 'connecting')) {
-        setPeerStatus('Network changed — switching to encrypted relay fallback...');
+        setPeerStatus('Network changed — reconnecting...');
         if (!relayDeadlineRef.current) relayDeadlineRef.current = Date.now() + 60_000;
         return;
       }
       if (!cancelledRef.current) {
-        failIncomingTransfer(controlChannel, dataChannel, new Error('The peer-to-peer data channel reported an error.'));
+        failIncomingTransfer(controlChannel, dataChannel, new Error('Connection interrupted. Please try again.'));
       }
     };
     controlChannel.onerror = handleError;
@@ -1287,12 +1276,12 @@ export default function ReceiveFlow() {
           !supportsOriginPrivateFileSystem()
         ) {
           throw new Error(
-            'This browser cannot stream large files to disk. Choose a save folder before joining, or use a browser that supports private file storage.'
+            'This browser cannot save large files. Choose a save folder before joining, or use Chrome or Safari.'
           );
         }
 
         updateState('preparing-storage');
-        setPeerStatus('Checking OPFS checkpoints & preparing stream...');
+        setPeerStatus('Preparing...');
 
         const resumeOffsets: Record<string, number> = {};
         let alreadyReceivedTotal = 0;
@@ -1332,10 +1321,10 @@ export default function ReceiveFlow() {
         setTotalReceived(alreadyReceivedTotal);
 
         if (!sendControl(controlChannel, { kind: 'manifest-ready', resumeOffsets })) {
-          throw new Error('Could not confirm the transfer manifest because the connection closed.');
+          throw new Error('Connection interrupted. Please try again.');
         }
         updateState('transferring');
-        setPeerStatus(alreadyReceivedTotal > 0 ? 'Resuming encrypted transfer...' : 'Receiving files...');
+        setPeerStatus(alreadyReceivedTotal > 0 ? 'Resuming...' : 'Receiving files...');
         return;
       }
 
@@ -1397,7 +1386,7 @@ export default function ReceiveFlow() {
           setTotalReceived(totalBytesRef.current);
           setEta(0);
           updateState('completed');
-          setPeerStatus('Transfer completed');
+          setPeerStatus('Transfer complete');
           clearSessionSnapshot(STORAGE_KEY);
           const sessionKey = sessionIdRef.current || code;
           void releaseTransferSession({
@@ -1406,7 +1395,7 @@ export default function ReceiveFlow() {
             resumeToken: resumeTokenRef.current,
             purge: true
           });
-          setToast({ id: Date.now().toString(), type: 'success', text: 'All files received and verified.' });
+          setToast({ id: Date.now().toString(), type: 'success', text: 'All files received.' });
         });
         return;
       }
@@ -1494,7 +1483,7 @@ export default function ReceiveFlow() {
     if (context.expectedSha256 && blob.size <= 64 * 1024 * 1024) {
       const actualHash = await sha256Hex(new Uint8Array(await blob.arrayBuffer()));
       if (actualHash !== context.expectedSha256) {
-        throw new Error('Whole-file SHA-256 verification failed after stream close.');
+        throw new Error('A file did not arrive correctly. Please try again.');
       }
     }
 
@@ -1551,7 +1540,7 @@ export default function ReceiveFlow() {
       let rawBuffer = buffer;
 
       if (!isChunkFrame(buffer) || !workerBridgeRef.current) {
-        throw new Error('Received unencrypted or unframed transfer data; refusing it.');
+        throw new Error('Received invalid data. Please try again.');
       }
       {
         const unpacked = await workerBridgeRef.current.unpackChunk(buffer);
@@ -1671,7 +1660,7 @@ export default function ReceiveFlow() {
     relayWatcherActiveRef.current = false;
     cleanupConnection(false);
     setState('failed');
-    setError(cause.message);
+    setError('Something went wrong. Please try again.');
     setErrorReasons([
       'Check that the receiving device has enough free storage',
       'Keep both devices awake and connected, then re-enter the code to resume'
@@ -1746,7 +1735,7 @@ export default function ReceiveFlow() {
             <span>Back</span>
           </Link>
           <h1>Receive Files &amp; Text</h1>
-          <p className="subtitle">Enter the 6-digit code or open a receiver link to receive encrypted files — direct when possible, relay fallback across networks.</p>
+          <p className="subtitle">Enter the 6-digit code or open the receiver link.</p>
           <Link href="/send" className="button buttonGhost buttonSmall transferModeSwitch">
             Send instead
           </Link>
@@ -1773,7 +1762,7 @@ export default function ReceiveFlow() {
               <div className="pairedInboxCard">
                 <div className="pairedQuickHeader">
                   <IconDevices />
-                  <strong>Incoming Paired Device Transfers</strong>
+                  <strong>Incoming Transfers</strong>
                 </div>
                 {pairedInvites.map((invite) => (
                   <div key={invite.pairHash} className="pairedInviteRow">
@@ -1799,7 +1788,7 @@ export default function ReceiveFlow() {
               <div className="directoryOptionBox">
                 <button type="button" className="button buttonGhost buttonSmall" onClick={() => void pickCustomDirectory()}>
                   <IconFolder />
-                  <span>Choose Direct Save Folder (Optional)</span>
+                  <span>Choose Save Folder (Optional)</span>
                 </button>
               </div>
             )}
@@ -1810,7 +1799,7 @@ export default function ReceiveFlow() {
           <div className="receiverStepBox connectingCard">
             <div className="spinner" aria-hidden="true" />
             <h3>{peerStatus}</h3>
-            <p className="mono">Session {code}</p>
+            <p className="mono">Code {code}</p>
             {incoming.length > 0 && <FileMetadata files={incoming} totalBytes={totalBytes} />}
             <div className="actionRow" style={{ justifyContent: 'center' }}>
               <button type="button" className="button buttonGhost" onClick={cancelTransfer}>
@@ -1848,8 +1837,8 @@ export default function ReceiveFlow() {
             <div className="successIcon" aria-hidden="true">
               <IconCheck width={28} height={28} />
             </div>
-            <h3>Files Received &amp; Verified</h3>
-            <p>{iceRoute === 'server-relay' ? 'All files arrived through the encrypted relay fallback and passed integrity checks and AES-256-GCM decryption.' : 'All chunks passed SHA-256 integrity checks and AES-256-GCM decryption.'}</p>
+            <h3>Files Received</h3>
+            <p>All files arrived successfully.</p>
 
             {remotePeerDevice && !pairSaved && (
               <div className="pairPromptRow">

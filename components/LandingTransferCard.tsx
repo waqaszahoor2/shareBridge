@@ -117,7 +117,7 @@ export default function LandingTransferCard() {
               <IconUpload width={20} height={20} />
             </div>
             <strong>Drop files to send</strong>
-            <span>or click to browse · end-to-end encrypted</span>
+            <span>or click to browse</span>
           </div>
 
           <div className="cardDivider"><span>or enter a code to receive</span></div>
@@ -153,7 +153,7 @@ export default function LandingTransferCard() {
         <div className="transferCardBody">
           <form onSubmit={handleReceiveSubmit} className="cardReceiveForm" noValidate>
             <label htmlFor="landingCodeInput" className="inputLabel">
-              Enter 6-digit code or zero-knowledge link
+              Enter the 6-digit code
             </label>
             <input
               id="landingCodeInput"

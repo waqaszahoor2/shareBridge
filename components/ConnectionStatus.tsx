@@ -11,12 +11,12 @@ interface ConnectionStatusProps {
 const stateLabels: Record<TransferState, { label: string; tone: string }> = {
   idle: { label: 'Ready', tone: 'neutral' },
   selecting: { label: 'Selecting Files', tone: 'neutral' },
-  'creating-session': { label: 'Creating Session', tone: 'info' },
+  'creating-session': { label: 'Preparing', tone: 'info' },
   'waiting-for-receiver': { label: 'Waiting for Receiver', tone: 'warning' },
-  joining: { label: 'Joining Room', tone: 'info' },
+  joining: { label: 'Joining', tone: 'info' },
   connecting: { label: 'Connecting', tone: 'info' },
   'waiting-for-sender-approval': { label: 'Waiting for Approval', tone: 'warning' },
-  'preparing-storage': { label: 'Preparing Stream', tone: 'info' },
+  'preparing-storage': { label: 'Preparing', tone: 'info' },
   transferring: { label: 'Transferring', tone: 'active' },
   completed: { label: 'Completed', tone: 'success' },
   declined: { label: 'Declined', tone: 'danger' },
@@ -32,7 +32,7 @@ export default function ConnectionStatus({ state, peerStatus, sendMode }: Connec
   return (
     <div className="statusCard" aria-live="polite">
       <div className="statusHeader">
-        <span className="statusDotLabel">Connection Status</span>
+        <span className="statusDotLabel">Status</span>
         <span className={`statusPill tone-${current.tone}`}>
           <span className="dot" /> {label}
         </span>

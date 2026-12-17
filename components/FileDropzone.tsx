@@ -87,7 +87,7 @@ export default function FileDropzone({ onFilesSelected, disabled = false, maxFil
         <IconUpload width={24} height={24} />
       </div>
       <h3>Drop files here to share</h3>
-      <p className="dropzoneSub">or browse files and folders for encrypted streaming</p>
+      <p className="dropzoneSub">or browse files and folders</p>
       <div className="dropzoneActions">
         <button
           type="button"
@@ -117,7 +117,7 @@ export default function FileDropzone({ onFilesSelected, disabled = false, maxFil
       <div className="dropzoneMeta mono">
         <span>Up to {maxFiles} files</span>
         <span>·</span>
-        <span>Multi-stream &gt;10 MB</span>
+        <span>Large files supported</span>
       </div>
     </div>
   );

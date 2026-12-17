@@ -19,16 +19,16 @@ const monoFont = JetBrains_Mono({
 export const metadata: Metadata = {
   metadataBase: new URL('https://sharebridge.my.id'),
   title: {
-    default: 'Share Bridge — Secure P2P File Transfer',
+    default: 'Share Bridge — Send Files Between Devices',
     template: '%s | Share Bridge'
   },
-  description: 'Send large files and text between browsers with end-to-end encryption — direct WebRTC when possible, encrypted relay fallback across networks.',
+  description: 'Send files and text between devices. Private, secure, works across networks.',
   applicationName: 'Share Bridge',
-  keywords: ['P2P file transfer', 'WebRTC', 'browser file sharing', 'large file transfer', 'encrypted transfer'],
+  keywords: ['file transfer', 'send files', 'share files between devices'],
   robots: { index: true, follow: true },
   openGraph: {
-    title: 'Share Bridge — Encrypted Browser-to-Browser File Transfer',
-    description: 'Move files between devices using WebRTC with ECDH encryption, plus an encrypted relay fallback when networks block a direct connection.',
+    title: 'Share Bridge — Send Files Between Devices',
+    description: 'Send files and text between devices. Private and secure.',
     url: 'https://sharebridge.my.id',
     siteName: 'Share Bridge',
     locale: 'en_US',
@@ -36,8 +36,8 @@ export const metadata: Metadata = {
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'Share Bridge — Encrypted Browser-to-Browser File Transfer',
-    description: 'Send large files between devices, direct when possible and through an encrypted relay fallback across networks.'
+    title: 'Share Bridge — Send Files Between Devices',
+    description: 'Send files and text between devices. Works across networks.'
   }
 };
 
@@ -57,7 +57,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
         <footer className="siteFooter">
           <div className="shell footerInner">
             <span>© {new Date().getFullYear()} Share Bridge</span>
-            <span>End-to-end encrypted transfer — direct when possible, encrypted relay fallback across networks.</span>
+            <span>Private and secure. Works across networks.</span>
           </div>
         </footer>
       </body>
