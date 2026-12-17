@@ -1536,9 +1536,25 @@ a {
 .progressTitle {
   display: flex;
   justify-content: space-between;
+  align-items: baseline;
   gap: 12px;
   font-size: 14px;
   margin-bottom: 10px;
+  min-width: 0;
+}
+
+.progressFileName {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.progressPercent {
+  flex: none;
+  font-size: 28px;
+  font-weight: 700;
+  line-height: 1.1;
 }
 
 .progressStatsGrid {
@@ -1554,6 +1570,8 @@ a {
   border-radius: var(--radius-sm);
   padding: 10px;
   text-align: center;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .statLabel {
@@ -2212,8 +2230,25 @@ a {
     display: inline-flex;
   }
 
+  .progressBox {
+    padding: 14px;
+  }
+
+  .progressPercent {
+    font-size: 24px;
+  }
+
   .progressStatsGrid {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .statItem {
+    padding: 8px 4px;
+  }
+
+  .statValue {
+    font-size: 12px;
   }
 
   .footerInner {

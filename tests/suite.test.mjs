@@ -1182,3 +1182,52 @@ test('receiver joining by code derives same key as sender', async () => {
   assert.ok(relayRoute.includes('meta.receiverSecretKnown = body.receiverSecretKnown === true'));
   assert.ok(receive.includes('Receiver backup attempt failed, will resume'));
 });
+
+// Test 54: receiver shows live percentage + speed (user request)
+test('receiver progress: percentage, speed window, decay, formatting, wiring', async () => {
+  const s = await import('../lib/client/transferStats.ts');
+  // Percentage: overall across files, clamped, unknown total = 0.
+  assert.equal(s.progressPercent(0, 10_000_000), 0);
+  assert.equal(s.progressPercent(4_250_000, 10_000_000), 42.5);
+  assert.equal(s.progressPercent(10_000_000, 10_000_000), 100);
+  assert.equal(s.progressPercent(99_000_000, 10_000_000), 100);
+  assert.equal(s.progressPercent(500, 0), 0);
+  // Speed from byte deltas over the window, not since-start average.
+  const t = new s.TransferSpeedTracker();
+  t.reset(0, 0);
+  assert.equal(t.sample(0, 0), 0);
+  let speed = 0;
+  for (let i = 1; i <= 10; i += 1) speed = t.sample(i * 131_072, i * 100); // ~1.25 MB/s
+  assert.ok(speed > 1_000_000 && speed < 1_600_000, `speed ${speed}`);
+  assert.equal(s.formatSpeed(speed).endsWith('MB/s'), true);
+  // Waiting/offline: speed decays to exactly 0, never freezes.
+  assert.ok(t.current(1_000 + 2_000) < speed);
+  assert.equal(t.current(1_000 + 3_000), 0);
+  assert.equal(s.etaSeconds(5_000_000, 0), 0);
+  assert.equal(s.etaSeconds(5_000_000, 1_000_000), 5);
+  // Resume baseline: already-received bytes are not instant speed.
+  const r = new s.TransferSpeedTracker();
+  r.reset(8_000_000, 0);
+  assert.equal(r.sample(8_000_000, 500), 0);
+  assert.ok(r.sample(8_131_072, 1_000) > 0);
+  // Formatting.
+  assert.equal(s.formatSpeed(0), '0 B/s');
+  assert.equal(s.formatBytes(0), '0 B');
+  assert.equal(s.formatBytes(10 * 1024 * 1024), '10.0 MB');
+  assert.equal(s.formatTime(0), '0s');
+  // Wiring: receiver renders progress in waiting/transferring/completed,
+  // samples every chunk, decays on a tick; card shows %/speed/bytes/ETA.
+  const receive = await readFile(new URL('../components/ReceiveFlow.tsx', import.meta.url), 'utf8');
+  const card = await readFile(new URL('../components/TransferProgress.tsx', import.meta.url), 'utf8');
+  assert.ok(receive.includes('speedTrackerRef.current.sample(totalReceivedRef.current, now)'));
+  assert.ok(receive.includes('speedTrackerRef.current.current(performance.now())'));
+  assert.ok(receive.includes("state === 'completed' ? 100 : progressPercent(totalReceived, totalBytes)"));
+  assert.equal((receive.match(/\{receiverProgress\}/g) || []).length, 3);
+  assert.ok(!receive.includes('totalReceivedRef.current / elapsedSeconds'));
+  for (const id of ['transfer-percent', 'transfer-speed', 'transfer-bytes', 'transfer-eta']) {
+    assert.ok(card.includes(`data-testid="${id}"`), id);
+  }
+  assert.ok(card.includes('{percent.toFixed(1)}%'));
+  assert.ok(card.includes('{formatSpeed(speed)}'));
+  assert.ok(card.includes('Time remaining'));
+});

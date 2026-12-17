@@ -35,12 +35,14 @@ export default function TransferProgress({
     <div className="progressBox">
       <div className="progressHeader">
         <div className="progressTitle">
-          <strong>
+          <strong className="progressFileName">
             {currentFileName
               ? `${direction === 'sending' ? 'Sending' : 'Receiving'}: ${currentFileName}`
               : `${direction === 'sending' ? 'Sending' : 'Receiving'} files...`}
           </strong>
-          <span className="mono">{percent.toFixed(1)}%</span>
+          <span className="mono progressPercent" data-testid="transfer-percent">
+            {percent.toFixed(1)}%
+          </span>
         </div>
         <div
           className="progressBarContainer"
@@ -65,17 +67,19 @@ export default function TransferProgress({
       <div className="progressStatsGrid">
         <div className="statItem">
           <span className="statLabel">Transferred</span>
-          <strong className="statValue mono">
+          <strong className="statValue mono" data-testid="transfer-bytes">
             {formatBytes(currentBytes)} / {formatBytes(totalBytes)}
           </strong>
         </div>
         <div className="statItem">
           <span className="statLabel">Speed</span>
-          <strong className="statValue mono">{formatSpeed(speed)}</strong>
+          <strong className="statValue mono" data-testid="transfer-speed">
+            {formatSpeed(speed)}
+          </strong>
         </div>
         <div className="statItem">
           <span className="statLabel">Time remaining</span>
-          <strong className="statValue mono">
+          <strong className="statValue mono" data-testid="transfer-eta">
             {currentBytes < totalBytes && speed <= 0 ? 'Calculating…' : formatTime(eta)}
           </strong>
         </div>

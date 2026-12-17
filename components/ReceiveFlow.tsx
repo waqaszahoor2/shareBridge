@@ -58,6 +58,7 @@ import { checkBrowserCapabilities } from '@/lib/client/capability';
 import { clearSessionSnapshot, readSessionSnapshot, writeSessionSnapshot } from '@/lib/client/sessionStorage';
 import { recordTransferHistory } from '@/lib/client/history';
 import { useWakeLock } from '@/lib/client/useWakeLock';
+import { TransferSpeedTracker, etaSeconds, progressPercent } from '@/lib/client/transferStats';
 import { downloadFilesAsZip } from '@/lib/webrtc/zip';
 import {
   deriveDiscoveryHash,
@@ -212,6 +213,7 @@ export default function ReceiveFlow() {
   const activeFilesMapRef = useRef<Record<string, ActiveFile>>({});
   const writeChainRef = useRef<Promise<void>>(Promise.resolve());
   const totalReceivedRef = useRef(0);
+  const speedTrackerRef = useRef(new TransferSpeedTracker());
   const startedAtRef = useRef(0);
   const lastUiRef = useRef(0);
   const cancelledRef = useRef(false);
@@ -322,8 +324,33 @@ export default function ReceiveFlow() {
   }
 
   const totalBytes = useMemo(() => incoming.reduce((sum, file) => sum + file.size, 0), [incoming]);
-  const totalProgress = totalBytes ? Math.min(100, (totalReceived / totalBytes) * 100) : 0;
+  const totalProgress =
+    state === 'completed' ? 100 : progressPercent(totalReceived, totalBytes);
   useWakeLock(state === 'transferring');
+
+  // Keep speed/ETA live even when no bytes are arriving: speed decays
+  // to 0 while waiting for the other device instead of freezing.
+  useEffect(() => {
+    if (
+      state !== 'joining' &&
+      state !== 'waiting-for-sender-approval' &&
+      state !== 'connecting' &&
+      state !== 'preparing-storage' &&
+      state !== 'transferring'
+    ) {
+      return;
+    }
+    const tick = () => {
+      const currentSpeed = speedTrackerRef.current.current(performance.now());
+      setSpeed(currentSpeed);
+      setEta(
+        etaSeconds(Math.max(0, totalBytesRef.current - totalReceivedRef.current), currentSpeed)
+      );
+    };
+    tick();
+    const timer = setInterval(tick, 500);
+    return () => clearInterval(timer);
+  }, [state]);
 
   function updateState(nextState: TransferState) {
     stateRef.current = nextState;
@@ -1080,6 +1107,10 @@ export default function ReceiveFlow() {
       setTotalReceived(alreadyReceived);
       startedAtRef.current = performance.now();
       lastUiRef.current = performance.now();
+      // Baseline at resume offset: old bytes must not count as speed.
+      speedTrackerRef.current.reset(alreadyReceived, performance.now());
+      setSpeed(0);
+      setEta(0);
 
       if (!relayWorkerBridgeRef.current) relayWorkerBridgeRef.current = new TransferWorkerBridge();
       if (!backupStartedAtRef.current) backupStartedAtRef.current = Date.now();
@@ -1348,6 +1379,7 @@ export default function ReceiveFlow() {
         recordTransferHistory('received', incomingRef.current, performance.now() - startedAtRef.current);
         setTotalReceived(totalBytesRef.current);
         setEta(0);
+        setSpeed(0);
         updateState('completed');
         setPeerStatus('Transfer complete');
         clearSessionSnapshot(STORAGE_KEY);
@@ -1568,6 +1600,9 @@ export default function ReceiveFlow() {
           lastUiRef.current = performance.now();
           totalReceivedRef.current = alreadyReceivedTotal;
           setTotalReceived(alreadyReceivedTotal);
+          speedTrackerRef.current.reset(alreadyReceivedTotal, performance.now());
+          setSpeed(0);
+          setEta(0);
         }
 
         if (!sendControl(controlChannel, { kind: 'manifest-ready', resumeOffsets })) {
@@ -1656,6 +1691,7 @@ export default function ReceiveFlow() {
           );
           setTotalReceived(totalBytesRef.current);
           setEta(0);
+          setSpeed(0);
           updateState('completed');
           setPeerStatus('Transfer complete');
           clearSessionSnapshot(STORAGE_KEY);
@@ -1902,13 +1938,14 @@ export default function ReceiveFlow() {
       await maybeFinalizeFile(controlChannel, context);
 
       const now = performance.now();
+      // Sample every chunk (cheap) so speed reflects bytes actually
+      // arriving; throttle only the React state updates.
+      const currentSpeed = speedTrackerRef.current.sample(totalReceivedRef.current, now);
       if (now - lastUiRef.current > 100 || totalReceivedRef.current === totalBytesRef.current) {
-        const elapsedSeconds = Math.max((now - startedAtRef.current) / 1000, 0.001);
-        const currentSpeed = totalReceivedRef.current / elapsedSeconds;
         const remainingBytes = Math.max(0, totalBytesRef.current - totalReceivedRef.current);
         setTotalReceived(Math.min(totalReceivedRef.current, totalBytesRef.current || totalReceivedRef.current));
         setSpeed(currentSpeed);
-        setEta(currentSpeed > 0 ? remainingBytes / currentSpeed : 0);
+        setEta(etaSeconds(remainingBytes, currentSpeed));
         lastUiRef.current = now;
       }
     });
@@ -1995,12 +2032,30 @@ export default function ReceiveFlow() {
     setReceivedTexts({});
     setReceivedDownloads([]);
     setTotalReceived(0);
+    speedTrackerRef.current.reset(0, performance.now());
     setSpeed(0);
     setEta(0);
     setError('');
     setErrorReasons([]);
     setPeerStatus('Not connected');
   }
+
+  // Percentage + speed + transferred/total + time remaining, shown
+  // while connecting/waiting, transferring/resuming, and at 100%.
+  const receiverProgress = (
+    <TransferProgress
+      direction="receiving"
+      progressPercentage={totalProgress}
+      currentBytes={totalReceived}
+      totalBytes={totalBytes}
+      speed={speed}
+      eta={eta}
+      currentFileName={activeFileName}
+      iceRoute={iceRoute}
+      rttMs={rttMs}
+      activeStreams={activeStreams}
+    />
+  );
 
   return (
     <main className="shell receiveLayout">
@@ -2079,6 +2134,7 @@ export default function ReceiveFlow() {
             <div className="spinner" aria-hidden="true" />
             <h3>{peerStatus}</h3>
             <p className="mono">Code {code}</p>
+            {receiverProgress}
             {incoming.length > 0 && <FileMetadata files={incoming} totalBytes={totalBytes} />}
             <div className="actionRow" style={{ justifyContent: 'center' }}>
               <button type="button" className="button buttonGhost" onClick={cancelTransfer}>
@@ -2090,18 +2146,7 @@ export default function ReceiveFlow() {
 
         {state === 'transferring' && (
           <div className="receiverStepBox">
-            <TransferProgress
-              direction="receiving"
-              progressPercentage={totalProgress}
-              currentBytes={totalReceived}
-              totalBytes={totalBytes}
-              speed={speed}
-              eta={eta}
-              currentFileName={activeFileName}
-              iceRoute={iceRoute}
-              rttMs={rttMs}
-              activeStreams={activeStreams}
-            />
+            {receiverProgress}
             <FileMetadata files={incoming} totalBytes={totalBytes} />
             <div className="actionRow">
               <button type="button" className="button buttonGhost" onClick={cancelTransfer}>
@@ -2118,6 +2163,7 @@ export default function ReceiveFlow() {
             </div>
             <h3>Files Received</h3>
             <p>All files arrived successfully.</p>
+            {receiverProgress}
 
             {remotePeerDevice && !pairSaved && (
               <div className="pairPromptRow">

@@ -3,6 +3,9 @@
 import { isCompressibleFile } from '@/lib/webrtc/chunkTransfer';
 import type { FileMeta } from '@/lib/types';
 
+// Pure formatting helpers live in transferStats (unit-tested there).
+export { formatBytes, formatSpeed, formatTime } from './transferStats';
+
 const categories: Record<string, string> = {
   // Documents & Presentations
   pdf: 'PDF', ppt: 'PowerPoint', pptx: 'PowerPoint', key: 'Presentation', odp: 'Presentation',
@@ -47,18 +50,6 @@ export function fileMeta(file: File): FileMeta {
   };
 }
 
-export function formatBytes(bytes: number) {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
-  const value = bytes / 1024 ** index;
-  return `${value >= 100 || index === 0 ? value.toFixed(0) : value.toFixed(value >= 10 ? 1 : 2)} ${units[index]}`;
-}
-
-export function formatSpeed(bytesPerSecond: number) {
-  return `${formatBytes(Math.max(0, bytesPerSecond))}/s`;
-}
-
 export function safeFileName(name: string) {
   const stripped = name
     .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
@@ -67,10 +58,3 @@ export function safeFileName(name: string) {
   return (stripped || 'download.bin').slice(0, 180);
 }
 
-export function formatTime(seconds: number) {
-  if (!Number.isFinite(seconds) || seconds < 0) return '—';
-  if (seconds < 60) return `${Math.ceil(seconds)}s`;
-  const minutes = Math.floor(seconds / 60);
-  const remain = Math.ceil(seconds % 60);
-  return `${minutes}m ${remain}s`;
-}
