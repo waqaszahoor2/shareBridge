@@ -19,8 +19,12 @@ import type { FileMeta } from '@/lib/types';
  *
  * Flow control: the sender may run at most RELAY_WINDOW items ahead of the
  * receiver's acknowledged sequence, which bounds server storage per session
- * to roughly RELAY_WINDOW * RELAY_MAX_CHUNK_BYTES. Acknowledged items are
- * deleted immediately.
+ * to roughly RELAY_WINDOW * RELAY_MAX_CHUNK_BYTES (24 x 512KB = 12MB raw,
+ * ~16MB base64, only reached if the receiver goes offline mid-transfer;
+ * acknowledged items are deleted immediately). Four concurrent 4-item
+ * batches keep up to 16 items in flight so link bandwidth, not request
+ * round trips, is the limit on fast networks, while the window still
+ * leaves acknowledgement headroom.
  */
 
 export const RELAY_WINDOW = 24;
@@ -36,7 +40,7 @@ export const RELAY_INITIAL_CHUNK_BYTES = 128 * 1024;
 export const RELAY_BATCH_ITEMS = 4;
 export const RELAY_GET_ITEMS = 4;
 /** Concurrent put-batch requests the sender keeps in flight. */
-export const RELAY_PUT_CONCURRENCY = 2;
+export const RELAY_PUT_CONCURRENCY = 4;
 /** Base64 inflates by 4/3; frame header + GCM overhead is under 128 bytes. */
 export const RELAY_MAX_ITEM_BASE64_LENGTH = Math.ceil((RELAY_MAX_CHUNK_BYTES + 1024) / 3) * 4;
 export const RELAY_MAX_BODY_BYTES = 3_600_000;
@@ -281,7 +285,7 @@ export function adaptRelayChunkSize(currentBytes: number, putDurationMs: number)
 }
 
 /**
- * Size chunks from measured throughput so a batch takes ~1s at whatever
+ * Size chunks from measured throughput so a batch takes ~1.4s at whatever
  * speed the network actually gives: on a 2MB/s link chunks grow to the
  * 512KB cap and the link, not request round trips, becomes the limit; on a
  * 50KB/s link they shrink to the floor so pieces still complete, ack and
@@ -295,8 +299,21 @@ export function adaptRelayChunkForThroughput(
   const current = Math.max(RELAY_MIN_CHUNK_BYTES, Math.min(RELAY_MAX_CHUNK_BYTES, currentBytes));
   if (!Number.isFinite(durationMs) || durationMs <= 0 || transferredBytes <= 0) return current;
   const bytesPerSecond = (transferredBytes / durationMs) * 1000;
-  const target = bytesPerSecond * 0.25; // ~0.25s of data per chunk, ~1s per 4-item batch
-  const next = Math.floor((current + target) / 2);
+  // Very slow links go straight to the floor so pieces ack/resume fast.
+  const target =
+    bytesPerSecond <= 64 * 1024 ? RELAY_MIN_CHUNK_BYTES : bytesPerSecond * 0.35;
+  // Weight the measured target higher so chunk size reaches the cap in a
+  // few batches on a fast link instead of creeping up over a whole file;
+  // it still shrinks toward the floor within a few batches on slow links.
+  const next = Math.floor(current * 0.35 + target * 0.65);
+  // Snap to the bounds so slow links actually reach the floor (and fast
+  // links the cap) instead of converging just short of them.
+  if (target <= RELAY_MIN_CHUNK_BYTES && next <= RELAY_MIN_CHUNK_BYTES * 1.1) {
+    return RELAY_MIN_CHUNK_BYTES;
+  }
+  if (target >= RELAY_MAX_CHUNK_BYTES && next >= RELAY_MAX_CHUNK_BYTES * 0.9) {
+    return RELAY_MAX_CHUNK_BYTES;
+  }
   return Math.max(RELAY_MIN_CHUNK_BYTES, Math.min(RELAY_MAX_CHUNK_BYTES, next));
 }
 

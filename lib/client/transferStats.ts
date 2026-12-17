@@ -107,8 +107,9 @@ export function formatSpeed(bytesPerSecond: number): string {
 /** e.g. 0s, 45s, 2m 5s */
 export function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '—';
-  if (seconds < 60) return `${Math.ceil(seconds)}s`;
-  const minutes = Math.floor(seconds / 60);
-  const remain = Math.ceil(seconds % 60);
-  return `${minutes}m ${remain}s`;
+  // Round the total first: ceil on the remainder alone produced "3m 60s".
+  const total = Math.ceil(seconds);
+  if (total < 60) return `${total}s`;
+  if (total < 3600) return `${Math.floor(total / 60)}m ${total % 60}s`;
+  return `${Math.floor(total / 3600)}h ${Math.floor((total % 3600) / 60)}m`;
 }

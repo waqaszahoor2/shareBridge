@@ -55,6 +55,7 @@ import {
 import type { RelayEvent, RelayState } from '@/lib/relay/protocol';
 import { triggerFileDownload, validateIncomingManifest } from '@/lib/webrtc/receiver';
 import { AutoDownloadQueue } from '@/lib/client/autoDownload';
+import { assembleChunkParts } from '@/lib/client/chunkParts';
 import { checkBrowserCapabilities } from '@/lib/client/capability';
 import { clearSessionSnapshot, readSessionSnapshot, writeSessionSnapshot } from '@/lib/client/sessionStorage';
 import { recordTransferHistory } from '@/lib/client/history';
@@ -126,6 +127,8 @@ type ActiveFile = {
   isCompressed: boolean;
   storagePromise: Promise<PreparedStorage | null>;
   chunks: ArrayBuffer[];
+  /** In-memory relay pieces by offset; assembled once at finalize. */
+  chunkParts?: Array<{ offset: number; data: ArrayBuffer }>;
   receivedDecompressedBytes: number;
   received: number;
   maxWrittenEnd: number;
@@ -1358,7 +1361,7 @@ export default function ReceiveFlow() {
         if (Date.now() - lastProgressRef.current > 10_000) {
           setPeerStatus('Waiting for other device...');
         }
-        await sleep(300);
+        await sleep(200);
         prefetched = fetchBatch(nextSeq - 1, writtenSeq);
         continue;
       }
@@ -1815,7 +1818,7 @@ export default function ReceiveFlow() {
     if (storage) await storage.writer.close();
     const blob = storage
       ? await storage.getFile()
-      : new Blob(context.chunks, { type: context.meta.type });
+      : new Blob(assembleChunkParts(context.chunkParts, context.chunks), { type: context.meta.type });
 
     if (context.receivedDecompressedBytes !== context.expectedFinalSize || blob.size !== context.expectedFinalSize) {
       throw new Error(
@@ -1823,7 +1826,7 @@ export default function ReceiveFlow() {
       );
     }
 
-    if (context.expectedSha256 && blob.size <= 64 * 1024 * 1024) {
+    if (context.expectedSha256 && blob.size <= 32 * 1024 * 1024) {
       const actualHash = await sha256Hex(new Uint8Array(await blob.arrayBuffer()));
       if (actualHash !== context.expectedSha256) {
         throw new Error('A file did not arrive correctly. Please try again.');
@@ -1855,7 +1858,14 @@ export default function ReceiveFlow() {
         ?.enqueue(context.meta.id, downloadableBlob, context.meta.name)
         .then((triggered) => {
           if (triggered) {
-            setToast({ id: Date.now().toString(), type: 'success', text: 'Saved to your device.' });
+            // Browsers give no confirmation and may block downloads
+            // without a tap, so never claim "saved" — point at the
+            // manual button if nothing appears.
+            setToast({
+              id: Date.now().toString(),
+              type: 'success',
+              text: 'Downloading to your device... If it does not appear, tap Download below.'
+            });
           }
         })
         .catch(() => {
@@ -1963,12 +1973,10 @@ export default function ReceiveFlow() {
           });
         }
       } else if (viaRelay) {
-        // In-memory fallback: place by offset so overlaps do not duplicate.
-        const existing = context.chunks.length === 1 ? new Uint8Array(context.chunks[0]) : new Uint8Array(0);
-        const merged = new Uint8Array(Math.max(existing.byteLength, writeEnd));
-        merged.set(existing);
-        merged.set(new Uint8Array(rawBuffer), writePos);
-        context.chunks = [merged.buffer];
+        // In-memory fallback (no disk streaming): keep pieces by offset
+        // and assemble once at finalize. Merging into one buffer per
+        // piece copied the whole file every time (O(n^2) on large files).
+        (context.chunkParts ??= []).push({ offset: writePos, data: rawBuffer });
       } else {
         context.chunks.push(rawBuffer);
       }

@@ -53,6 +53,7 @@ import {
   type RelayEvent
 } from '@/lib/relay/protocol';
 import { sha256Hex } from '@/lib/crypto/sessionCrypto';
+import { TransferSpeedTracker, etaSeconds } from '@/lib/client/transferStats';
 import { streamFilesAsZip } from '@/lib/webrtc/zip';
 import { sendSelectedFiles, type ParallelStreamHandle } from '@/lib/webrtc/sender';
 import { TransferWorkerBridge } from '@/lib/webrtc/workerBridge';
@@ -1213,7 +1214,7 @@ export default function SendFlow() {
       }
       acceptWaits += 1;
       if (acceptWaits > 20) setPeerStatus('Waiting for other device...');
-      await sleep(700);
+      await sleep(400);
       const result = await withRelayRetry(() => relayState(credentials), {
         isCancelled,
         onRetry: () => setPeerStatus('Reconnecting...')
@@ -1271,13 +1272,16 @@ export default function SendFlow() {
       0
     );
     setSentBytes(relaySent);
-    const relayStartedAt = performance.now();
+    // Same sliding-window speed as the receiver (not a since-start
+    // average, which included waiting time and resume bytes), baselined
+    // at the resume offset so both screens agree.
+    const speedTracker = new TransferSpeedTracker();
+    speedTracker.reset(relaySent, performance.now());
     const reportRelayProgress = () => {
-      const elapsed = Math.max((performance.now() - relayStartedAt) / 1000, 0.001);
-      const currentSpeed = relaySent / elapsed;
+      const currentSpeed = speedTracker.sample(relaySent, performance.now());
       setSentBytes(Math.min(relaySent, relayTotal));
       setSpeed(currentSpeed);
-      setEta(currentSpeed > 0 ? Math.max(0, (relayTotal - relaySent) / currentSpeed) : 0);
+      setEta(etaSeconds(Math.max(0, relayTotal - relaySent), currentSpeed));
     };
 
     const refreshAcked = async () => {
@@ -1455,7 +1459,10 @@ export default function SendFlow() {
       }
 
       let fileSha256: string | undefined;
-      if (!item.meta.isStreamedZip && item.file.size <= 64 * 1024 * 1024) {
+      // Whole-file hash only up to 32MB: above that it would load the
+      // entire file into memory; large files rely on per-piece checks
+      // plus exact size verification on the receiver.
+      if (!item.meta.isStreamedZip && item.file.size <= 32 * 1024 * 1024) {
         fileSha256 = await sha256Hex(new Uint8Array(await item.file.arrayBuffer())).catch(() => undefined);
       }
       await putItem({
@@ -1478,7 +1485,8 @@ export default function SendFlow() {
       if (Date.now() > ackDeadline) {
         throw new Error('The other device did not come back.');
       }
-      await sleep(600);
+      await sleep(400);
+      setSpeed(speedTracker.current(performance.now()));
       try {
         const current = await refreshAcked();
         if (completionConfirmed({ ackedSeq, finalSeq, relayStatus: current.status })) break;

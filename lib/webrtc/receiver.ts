@@ -14,17 +14,36 @@ export function validateIncomingManifest(files: unknown): FileMeta[] {
   }));
 }
 
-export function triggerFileDownload(blob: Blob, name: string) {
+/**
+ * Single download mechanism for BOTH the manual Download button and
+ * auto-download on receipt, so the two can never diverge.
+ *
+ * Auto-download has no user gesture, so it must be maximally compatible:
+ * a real <a download> in the DOM (not display:none — some browsers ignore
+ * clicks on hidden anchors), clicked synchronously, and left in place
+ * long enough for the browser to start reading the blob. Returns true
+ * when the click was dispatched; browsers give no signal if they then
+ * block it, so callers must not claim the file was "saved".
+ */
+export function triggerFileDownload(blob: Blob, name: string): boolean {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
   anchor.download = safeFileName(name);
   anchor.rel = 'noopener';
-  anchor.style.display = 'none';
+  anchor.dataset.testid = 'file-download-trigger';
+  // Visually hidden but rendered: display:none anchors are dropped by
+  // some browsers when clicked programmatically without a gesture.
+  anchor.style.position = 'fixed';
+  anchor.style.left = '-9999px';
+  anchor.style.top = '0';
+  anchor.style.opacity = '0';
+  anchor.style.pointerEvents = 'none';
   document.body.appendChild(anchor);
   anchor.click();
-  setTimeout(() => anchor.remove(), 1_000);
-  // Keep the object URL alive long enough for large downloads to finish
-  // reading the blob; revoking early can fail the save on slow devices.
+  // Keep anchor + object URL alive while the browser starts/finishes
+  // reading the blob; removing/revoking early can fail large saves.
+  setTimeout(() => anchor.remove(), 60_000);
   setTimeout(() => URL.revokeObjectURL(url), 600_000);
+  return true;
 }

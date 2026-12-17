@@ -1300,6 +1300,95 @@ test('relay speed: batch window, throughput chunk sizing, auto-download queue', 
   assert.equal(failing.hasDownloaded('c'), false);
   assert.ok(receive.includes('autoDownloadQueueRef.current'));
   assert.ok(receive.includes("'Downloading to your device...'"));
-  assert.ok(receive.includes("'Saved to your device.'"));
+  // Honest wording: browsers may block gesture-less downloads and give
+  // no confirmation, so the UI must never claim the file was saved.
+  assert.ok(!receive.includes("'Saved to your device.'"));
+  assert.ok(receive.includes('If it does not appear, tap Download below.'));
   assert.ok(receive.includes('onClick={() => triggerFileDownload(file.blob, file.name)}'));
+  // Auto and manual use the exact same trigger; it is a rendered (not
+  // display:none) anchor left in the DOM while the download starts.
+  assert.ok(receive.includes('new AutoDownloadQueue(triggerFileDownload)'));
+  const receiverLib = await readFile(new URL('../lib/webrtc/receiver.ts', import.meta.url), 'utf8');
+  assert.ok(receiverLib.includes("anchor.dataset.testid = 'file-download-trigger'"));
+  assert.ok(!receiverLib.includes("anchor.style.display = 'none'"));
+  assert.ok(receiverLib.includes('document.body.appendChild(anchor)'));
+  assert.ok(receiverLib.includes('anchor.click()'));
+});
+
+// Test 56: improvement round — ETA rounding, speed tuning bounds,
+// multi-file overall % + sequential auto-download, large-file memory.
+test('improvements: ETA format, concurrency, multi-file, chunk parts', async () => {
+  const s = await import('../lib/client/transferStats.ts');
+  // ETA never shows 60s (live bug: "3m 60s") and handles hours.
+  assert.equal(s.formatTime(59.2), '1m 0s');
+  assert.equal(s.formatTime(239.6), '4m 0s');
+  assert.equal(s.formatTime(125), '2m 5s');
+  assert.equal(s.formatTime(3661), '1h 1m');
+  assert.equal(s.formatTime(0), '0s');
+  for (let sec = 0; sec < 7200; sec += 37.3) {
+    assert.ok(!s.formatTime(sec).includes('60s'), s.formatTime(sec));
+  }
+
+  const relay = await import('../lib/relay/protocol.ts');
+  // More parallel batches, still inside the acknowledgement window and
+  // the server storage bound (window x max chunk).
+  assert.equal(relay.RELAY_PUT_CONCURRENCY, 4);
+  assert.ok(relay.RELAY_PUT_CONCURRENCY * relay.RELAY_BATCH_ITEMS <= relay.RELAY_WINDOW);
+  assert.ok(relay.RELAY_WINDOW * relay.RELAY_MAX_CHUNK_BYTES <= 12 * 1024 * 1024);
+  // Fast link reaches the cap in a few batches; slow link reaches floor.
+  let chunk = relay.RELAY_INITIAL_CHUNK_BYTES;
+  for (let i = 0; i < 4; i += 1) {
+    chunk = relay.adaptRelayChunkForThroughput(chunk, 4 * chunk, (4 * chunk) / 2000);
+  }
+  assert.equal(chunk, relay.RELAY_MAX_CHUNK_BYTES);
+  chunk = relay.RELAY_MAX_CHUNK_BYTES;
+  for (let i = 0; i < 8; i += 1) {
+    chunk = relay.adaptRelayChunkForThroughput(chunk, 4 * chunk, (4 * chunk) / 50);
+  }
+  assert.equal(chunk, relay.RELAY_MIN_CHUNK_BYTES);
+
+  // Multiple files + text snippet: overall % is across the sum, and
+  // auto-download triggers each file once, sequentially, in order.
+  const files = [
+    { id: 'f1', name: 'a.bin', size: 3_000_000 },
+    { id: 'f2', name: 'shared-note.txt', size: 500 },
+    { id: 'f3', name: 'b.bin', size: 1_000_000 }
+  ];
+  const total = files.reduce((sum, f) => sum + f.size, 0);
+  assert.equal(Math.round(s.progressPercent(2_000_250, total) * 10) / 10, 50.0);
+  const { AutoDownloadQueue } = await import('../lib/client/autoDownload.ts');
+  const order = [];
+  const queue = new AutoDownloadQueue((blob, name) => order.push(name), 1, async () => undefined);
+  const blob = new Blob(['x']);
+  await Promise.all(files.map((f) => queue.enqueue(f.id, blob, f.name)));
+  assert.deepEqual(order, ['a.bin', 'shared-note.txt', 'b.bin']);
+
+  // In-memory pieces assemble in offset order with resume overlap trimmed.
+  const { assembleChunkParts } = await import('../lib/client/chunkParts.ts');
+  const enc = (text) => new TextEncoder().encode(text).buffer;
+  const assembled = assembleChunkParts(
+    [
+      { offset: 4, data: enc('o world') },
+      { offset: 0, data: enc('hello') },
+      { offset: 0, data: enc('hello') }
+    ],
+    []
+  );
+  assert.equal(await new Blob(assembled).text(), 'hello world');
+  assert.deepEqual(assembleChunkParts(undefined, [enc('x')]).length, 1);
+
+  // Wiring: sender uses the same speed tracker as receiver; large-file
+  // hash threshold lowered; no O(n^2) in-memory merge remains.
+  const send = await readFile(new URL('../components/SendFlow.tsx', import.meta.url), 'utf8');
+  const receive = await readFile(new URL('../components/ReceiveFlow.tsx', import.meta.url), 'utf8');
+  assert.ok(send.includes('new TransferSpeedTracker()'));
+  assert.ok(send.includes('speedTracker.reset(relaySent, performance.now())'));
+  assert.ok(!send.includes('relaySent / elapsed'));
+  assert.ok(send.includes('item.file.size <= 32 * 1024 * 1024'));
+  assert.ok(receive.includes('blob.size <= 32 * 1024 * 1024'));
+  assert.ok(receive.includes('assembleChunkParts(context.chunkParts, context.chunks)'));
+  assert.ok(!receive.includes('merged.set(existing)'));
+  const readme = await readFile(new URL('../README.md', import.meta.url), 'utf8');
+  assert.ok(readme.includes('Large Files & Storage Bounds'));
+  assert.ok(readme.includes('128MB per file'));
 });
