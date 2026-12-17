@@ -83,9 +83,11 @@ import {
 import { clearSessionSnapshot, readSessionSnapshot, writeSessionSnapshot } from '@/lib/client/sessionStorage';
 import { recordTransferHistory } from '@/lib/client/history';
 import { useWakeLock } from '@/lib/client/useWakeLock';
+import { deriveSafetyNumber } from '@/lib/client/safetyNumber';
 import type { FileMeta, IceRouteType, SignalMessage, TransferState } from '@/lib/types';
 
 import ConnectionStatus from './ConnectionStatus';
+import SafetyNumber from './SafetyNumber';
 import CreateTransferButton from './CreateTransferButton';
 import ErrorMessage from './ErrorMessage';
 import FileDropzone from './FileDropzone';
@@ -128,6 +130,7 @@ export default function SendFlow() {
   const [remotePeerDevice, setRemotePeerDevice] = useState<PairedDevice | null>(null);
   const [pairSaved, setPairSaved] = useState(false);
   const [filesMissing, setFilesMissing] = useState(false);
+  const [safetyNumber, setSafetyNumber] = useState('');
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const parallelStreamsRef = useRef<ParallelStreamHandle[]>([]);
@@ -282,6 +285,15 @@ export default function SendFlow() {
   const sessionAlreadyApprovedRef = useRef(false);
 
   const totalBytes = useMemo(() => selected.reduce((sum, item) => sum + item.file.size, 0), [selected]);
+  // Receivers without disk streaming hold a file in memory (128MB cap), so
+  // warn honestly about very large files instead of promising any size.
+  const hasLargeFile = selected.some((item) => item.file.size > 128 * 1024 * 1024);
+  const largeFileWarning = hasLargeFile ? (
+    <div className="relayWarningBanner" role="note">
+      <strong>Large file:</strong> the other device may need Chrome or a save folder to
+      receive it. Keep both devices online until it finishes.
+    </div>
+  ) : null;
   const totalProgress = totalBytes ? Math.min(100, (sentBytes / totalBytes) * 100) : 0;
   useWakeLock(state === 'transferring');
 
@@ -693,6 +705,7 @@ export default function SendFlow() {
     ecdhInitiatedRef.current = false;
     resumeOffsetsRef.current = {};
     setPairSaved(false);
+    setSafetyNumber('');
     setRemotePeerDevice(null);
 
     try {
@@ -1224,6 +1237,9 @@ export default function SendFlow() {
     }
 
     relayAcceptedRef.current = true;
+    void deriveSafetyNumber(pubJwk, relay.receiverPublicKey)
+      .then(setSafetyNumber)
+      .catch(() => undefined);
     const remotePub = await importEcdhPublicKey(relay.receiverPublicKey);
     // Code-only receivers do not hold the link secret; deriving with it
     // here and without it there breaks every chunk (796-737). Agree first.
@@ -1545,6 +1561,10 @@ export default function SendFlow() {
       }
 
       if (message.kind === 'ecdh-ack' && message.publicKey && ecdhPairRef.current) {
+        void exportPublicKeyJwk(ecdhPairRef.current.publicKey)
+          .then((ownPubJwk) => deriveSafetyNumber(ownPubJwk, message.publicKey as JsonWebKey))
+          .then(setSafetyNumber)
+          .catch(() => undefined);
         const remotePub = await importEcdhPublicKey(message.publicKey);
         const aesKey = await deriveSessionAesKey(
           ecdhPairRef.current.privateKey,
@@ -1758,6 +1778,7 @@ export default function SendFlow() {
       ).catch(() => undefined);
     }
     relayStartedRef.current = false;
+    setSafetyNumber('');
     setFilesMissing(false);
     cleanupConnection();
     if (typeof window !== 'undefined') {
@@ -1811,6 +1832,10 @@ export default function SendFlow() {
         </div>
 
         <ConnectionStatus state={state} peerStatus={peerStatus} sendMode={sendMode} />
+
+        {safetyNumber && state !== 'idle' && state !== 'selecting' && (
+          <SafetyNumber value={safetyNumber} />
+        )}
 
         {error && (
           <ErrorMessage
@@ -1890,6 +1915,7 @@ export default function SendFlow() {
             {selected.length > 0 && (
               <div className="selectedSection">
                 <FileMetadata files={selected} totalBytes={totalBytes} sendMode={sendMode} />
+                {largeFileWarning}
                 {selected.length > 1 && sendMode === 'files' && (
                   <label className="zipStreamToggle">
                     <input
@@ -1978,6 +2004,7 @@ export default function SendFlow() {
               </div>
             )}
             <FileMetadata files={selected} totalBytes={totalBytes} sendMode={sendMode} />
+            {largeFileWarning}
             <FilePreview files={selected} readOnly />
 
             {isApproving && (

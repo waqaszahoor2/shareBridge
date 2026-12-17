@@ -2,7 +2,6 @@
 
 import { formatBytes, formatSpeed, formatTime } from '@/lib/client/files';
 import type { IceRouteType } from '@/lib/types';
-import ConnectionPathBadge from './ConnectionPathBadge';
 
 interface TransferProgressProps {
   progressPercentage: number;
@@ -24,10 +23,9 @@ export default function TransferProgress({
   speed,
   eta,
   currentFileName,
-  direction,
-  iceRoute = 'unknown',
-  rttMs,
-  activeStreams = 1
+  direction
+  // iceRoute/rttMs/activeStreams stay in the props type for callers, but
+  // connection internals are deliberately not shown to users.
 }: TransferProgressProps) {
   const percent = Math.min(100, Math.max(0, progressPercentage));
 
@@ -55,14 +53,6 @@ export default function TransferProgress({
           <div className="progressBarFill" style={{ width: `${percent}%` }} />
         </div>
       </div>
-
-      <ConnectionPathBadge
-        route={iceRoute}
-        speedBytesPerSec={speed}
-        etaSeconds={eta}
-        rttMs={rttMs}
-        activeStreams={activeStreams}
-      />
 
       <div className="progressStatsGrid">
         <div className="statItem">

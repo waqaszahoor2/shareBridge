@@ -2285,3 +2285,35 @@ a {
     font-weight: 600;
   }
 }
+
+.safetyNumberBox {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 12px;
+  padding: 12px 14px;
+  margin: 12px 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  font-size: 13px;
+}
+
+.safetyNumberLabel {
+  font-weight: 600;
+}
+
+.safetyNumberValue {
+  font-size: 20px;
+  letter-spacing: 2px;
+}
+
+.safetyNumberHint {
+  opacity: 0.8;
+}
+
+.riskyFileWarning {
+  display: block;
+  margin-top: 2px;
+  color: var(--status-warning);
+  font-size: 12px;
+}

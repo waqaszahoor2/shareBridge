@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { PeerRole, SignalMessage, SignalType } from '@/lib/types';
-import { enforceRateLimit, isSameOrigin, noStoreJson, normalizeSessionKey, ACTIVE_SESSION_TTL_SECONDS } from '@/lib/server/security';
+import { enforceRateLimit, isSameOrigin, noStoreJson, normalizeSessionKey, ACTIVE_SESSION_TTL_SECONDS , rateLimitHeaders } from '@/lib/server/security';
 import { hasRedis, incrementWithTtl, pushSignal, readSignals, touch } from '@/lib/server/store';
 import { authenticateSignal } from '@/lib/server/signalAuth';
 import { emitSignal } from '@/lib/server/signalRealtime';
@@ -42,20 +42,16 @@ async function handleSignal(request: Request) {
     return noStoreJson(
       {
         success: false,
-        error: 'Shared session storage is not configured.',
-        code: 'MISSING_SESSION_STORE',
-        reasons: [
-          'Add UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN to your deployment',
-          'or connect a Vercel KV / Upstash Redis store before testing cross-browser transfer',
-          'Browser-to-browser transfer requires a shared server-side session store'
-        ]
+        error: 'Service is temporarily unavailable. Please try again later.',
+        code: 'SERVICE_UNAVAILABLE',
+        reasons: ['Please try again in a few minutes.']
       },
       { status: 503 }
     );
   }
 
   if (!(await enforceRateLimit(request, 'signal', 420))) {
-    return noStoreJson({ success: false, error: 'Signal rate limit exceeded.' }, { status: 429 });
+    return noStoreJson({ success: false, error: 'Signal rate limit exceeded.' }, { status: 429, headers: rateLimitHeaders() });
   }
 
   const contentLength = Number(request.headers.get('content-length') ?? '0');

@@ -1,4 +1,4 @@
-import { createCode, createSecret, enforceRateLimit, hashSecret, isSameOrigin, noStoreJson, SESSION_TTL_SECONDS } from '@/lib/server/security';
+import { createCode, createSecret, enforceRateLimit, hashSecret, isSameOrigin, noStoreJson, SESSION_TTL_SECONDS , rateLimitHeaders } from '@/lib/server/security';
 import { del, hasRedis, putIfAbsent } from '@/lib/server/store';
 import type { FileMeta } from '@/lib/types';
 
@@ -28,13 +28,9 @@ export async function POST(request: Request) {
       return noStoreJson(
         {
           success: false,
-          error: 'Shared session storage is not configured.',
-          code: 'MISSING_SESSION_STORE',
-          reasons: [
-            'Add UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN to your deployment',
-            'or connect a Vercel KV / Upstash Redis store before testing cross-browser transfer',
-            'Browser-to-browser transfer requires a shared server-side session store'
-          ]
+          error: 'Service is temporarily unavailable. Please try again later.',
+          code: 'SERVICE_UNAVAILABLE',
+          reasons: ['Please try again in a few minutes.']
         },
         { status: 503 }
       );
@@ -48,7 +44,7 @@ export async function POST(request: Request) {
           code: 'RATE_LIMITED',
           reasons: ['Rate limit exceeded. Please wait a minute.']
         },
-        { status: 429 }
+        { status: 429, headers: rateLimitHeaders() }
       );
     }
 

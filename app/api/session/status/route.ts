@@ -5,7 +5,8 @@ import {
   normalizeSessionKey,
   safeSecretEquals,
   ACTIVE_SESSION_TTL_SECONDS,
-  SESSION_TTL_SECONDS
+  SESSION_TTL_SECONDS,
+  rateLimitHeaders
 } from '@/lib/server/security';
 import { del, get, hasRedis, put } from '@/lib/server/store';
 import { extendSessionTtl, receiverKey, sessionKey } from '@/lib/server/sessionKeys';
@@ -60,15 +61,15 @@ export async function POST(request: Request) {
       return noStoreJson(
         {
           success: false,
-          error: 'Shared session storage is not configured.',
-          code: 'MISSING_SESSION_STORE',
-          reasons: ['Add UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN to your deployment']
+          error: 'Service is temporarily unavailable. Please try again later.',
+          code: 'SERVICE_UNAVAILABLE',
+          reasons: ['Please try again in a few minutes.']
         },
         { status: 503 }
       );
     }
     if (!(await enforceRateLimit(request, 'session-status', 300))) {
-      return noStoreJson({ success: false, error: 'Rate limit exceeded' }, { status: 429 });
+      return noStoreJson({ success: false, error: 'Rate limit exceeded' }, { status: 429, headers: rateLimitHeaders() });
     }
 
     let body: {

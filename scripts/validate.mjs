@@ -11,7 +11,10 @@ const required = [
   'components/FileUploader.tsx', 'components/FilePreview.tsx', 'components/FileMetadata.tsx',
   'components/CreateTransferButton.tsx', 'components/TransferCode.tsx', 'components/ReceiverJoin.tsx',
   'components/CodeInput.tsx', 'components/ConnectionStatus.tsx', 'components/TransferProgress.tsx',
-  'components/ErrorMessage.tsx', 'components/ToastNotification.tsx', 'lib/codeUtils.ts',
+  'components/ErrorMessage.tsx', 'components/ToastNotification.tsx',
+  'components/SafetyNumber.tsx', 'lib/client/safetyNumber.ts',
+  'lib/client/capability.ts', 'public/manifest.webmanifest',
+  'public/icons/icon-192.png', 'public/icons/icon-512.png', 'public/og-image.png',
   'lib/utils/code.ts', 'lib/utils/transferCode.ts', 'lib/webrtc/peerConnection.ts',
   'lib/webrtc/signaling.ts', 'lib/webrtc/dataChannel.ts', 'lib/webrtc/sender.ts',
   'lib/webrtc/receiver.ts', 'lib/webrtc/chunkTransfer.ts', 'lib/server/security.ts',
@@ -47,7 +50,7 @@ console.log(`Next.js ${pkg.dependencies.next} / React ${pkg.dependencies.react}`
 console.log(`${required.length} required project files verified.`);
 
 const { access: accessPath } = await import('node:fs/promises');
-for (const gone of ['app/offline/page.tsx', 'components/OfflineTransferFlow.tsx', 'lib/webrtc/offlinePairing.ts']) {
+for (const gone of ['app/offline/page.tsx', 'components/OfflineTransferFlow.tsx', 'lib/webrtc/offlinePairing.ts', 'lib/codeUtils.ts', 'components/ConnectionPathBadge.tsx']) {
   let exists = true;
   try { await accessPath(gone); } catch { exists = false; }
   if (exists) throw new Error(`Removed hotspot file still present: ${gone}`);

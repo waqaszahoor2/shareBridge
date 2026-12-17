@@ -1,4 +1,4 @@
-import { enforceRateLimit, isSameOrigin, noStoreJson, normalizeSessionKey, safeSecretEquals } from '@/lib/server/security';
+import { enforceRateLimit, isSameOrigin, noStoreJson, normalizeSessionKey, safeSecretEquals , rateLimitHeaders } from '@/lib/server/security';
 import { del, get, hasRedis, put } from '@/lib/server/store';
 import { purgeRelay } from '@/lib/server/sessionKeys';
 
@@ -13,10 +13,10 @@ export async function POST(request: Request) {
     }
 
     if (!hasRedis()) {
-      return noStoreJson({ success: false, error: 'Shared session storage is not configured.' }, { status: 503 });
+      return noStoreJson({ success: false, error: 'Service is temporarily unavailable. Please try again later.' }, { status: 503 });
     }
     if (!(await enforceRateLimit(request, 'release', 40))) {
-      return noStoreJson({ success: false, error: 'Rate limit exceeded' }, { status: 429 });
+      return noStoreJson({ success: false, error: 'Rate limit exceeded' }, { status: 429, headers: rateLimitHeaders() });
     }
 
     let body: { code?: string; receiverId?: string; resumeToken?: string; token?: string; purge?: boolean };

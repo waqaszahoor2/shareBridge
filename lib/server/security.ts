@@ -1,6 +1,6 @@
 import 'server-only';
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
-import { incrementWithTtl } from './store';
+import { get, incrementWithTtl } from './store';
 
 export const SESSION_TTL_SECONDS = 10 * 60; // 10 minutes to join/approve
 /** Approved/transferring sessions wait for an offline device to return:
@@ -78,8 +78,9 @@ export type TurnConfigDiagnostics = {
 };
 
 /**
- * Names-only diagnostics so a misnamed / Preview-only / not-redeployed TURN
- * configuration is visible from /api/health without exposing any values.
+ * Names-only diagnostics for server-side use (logs/tests) so a misnamed /
+ * Preview-only / not-redeployed TURN configuration can be spotted. Never
+ * return this from a public route: env var names are deployment internals.
  * Accepted forms:
  *   HMAC:   TURN_SECRET + TURN_URLS
  *   Static: TURN_URL(S) + TURN_USERNAME + TURN_CREDENTIAL
@@ -137,17 +138,31 @@ export function generateTurnCredentials(usernamePrefix = 'peerbridge', ttlSecond
 }
 
 export function getClientIp(request: Request): string {
-  return (
-    request.headers.get('x-vercel-forwarded-for')?.split(',')[0]?.trim() ||
-    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
-    'unknown'
-  ).slice(0, 80);
+  // x-vercel-forwarded-for is set by the platform and cannot be spoofed by
+  // the client. The x-forwarded-for fallback takes the LAST hop (appended
+  // by the closest proxy) rather than the first, which is fully
+  // client-controlled whenever a proxy appends instead of replacing.
+  const vercelIp = request.headers.get('x-vercel-forwarded-for')?.split(',')[0]?.trim();
+  if (vercelIp) return vercelIp.slice(0, 80);
+  const hops = (request.headers.get('x-forwarded-for') || '')
+    .split(',')
+    .map((hop) => hop.trim())
+    .filter(Boolean);
+  return (hops[hops.length - 1] || 'unknown').slice(0, 80);
 }
 
 export function isSameOrigin(request: Request): boolean {
+  // Every state-changing route here is a POST, and browsers always send
+  // Origin on POST fetch (same-origin included), so a missing Origin is
+  // not a browser request from our own pages. The one exception accepted
+  // is an explicit same-origin fetch-metadata signal.
   const origin = request.headers.get('origin');
-  if (!origin) return true;
-  const host = request.headers.get('x-forwarded-host') || request.headers.get('host');
+  if (!origin) {
+    return request.headers.get('sec-fetch-site') === 'same-origin';
+  }
+  // Prefer the Host header (what the request was addressed to) over
+  // x-forwarded-host, which a client can spoof when no proxy overwrites it.
+  const host = request.headers.get('host') || request.headers.get('x-forwarded-host');
   if (!host) return false;
   try {
     const originHost = new URL(origin).host.toLowerCase();
@@ -163,6 +178,47 @@ export async function enforceRateLimit(request: Request, action: string, limit: 
   const key = `pb:rate:${action}:${ip}:${window}`;
   const count = await incrementWithTtl(key, 90);
   return count <= limit;
+}
+
+/** Seconds until the current fixed rate-limit window rolls over. */
+export function rateLimitRetryAfterSeconds(nowMs: number = Date.now()): number {
+  return 60 - Math.floor((nowMs % 60_000) / 1000);
+}
+
+export function rateLimitHeaders(nowMs: number = Date.now()): Record<string, string> {
+  return { 'Retry-After': String(rateLimitRetryAfterSeconds(nowMs)) };
+}
+
+/**
+ * Per-code failed-join throttle. The per-IP limit alone lets a botnet
+ * hammer one known/claimed code (e.g. guessing the receiver resume
+ * token) from many addresses; this counter is keyed by the code itself,
+ * so the source addresses do not matter. Only failures against an
+ * existing session are recorded, and a receiver resuming with the real
+ * token is exempt in the join route, so the legitimate receiver is never
+ * locked out by someone else's failures.
+ */
+export const JOIN_FAILURE_LIMIT = 10;
+export const JOIN_FAILURE_WINDOW_SECONDS = 10 * 60;
+
+function joinFailureKey(code: string): string {
+  return `pb:joinfail:${hashSecret(code)}`;
+}
+
+/** 0 = not throttled; otherwise seconds to wait, doubling per extra failure. */
+export function joinFailureRetryAfterSeconds(failures: number): number {
+  if (!Number.isFinite(failures) || failures < JOIN_FAILURE_LIMIT) return 0;
+  return Math.min(300, 30 * 2 ** (failures - JOIN_FAILURE_LIMIT));
+}
+
+export async function failedJoinCount(code: string): Promise<number> {
+  const raw = await get(joinFailureKey(code));
+  const count = Number(raw ?? '0');
+  return Number.isFinite(count) && count > 0 ? count : 0;
+}
+
+export async function recordFailedJoin(code: string): Promise<number> {
+  return incrementWithTtl(joinFailureKey(code), JOIN_FAILURE_WINDOW_SECONDS);
 }
 
 export function noStoreJson(data: unknown, init: ResponseInit = {}) {

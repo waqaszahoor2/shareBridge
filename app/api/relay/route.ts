@@ -4,7 +4,8 @@ import {
   isSameOrigin,
   noStoreJson,
   normalizeSessionKey,
-  ACTIVE_SESSION_TTL_SECONDS
+  ACTIVE_SESSION_TTL_SECONDS,
+  rateLimitHeaders
 } from '@/lib/server/security';
 import { hasRedis, pipeline, put } from '@/lib/server/store';
 import { authenticateSignalWithRecords } from '@/lib/server/signalAuth';
@@ -118,9 +119,9 @@ export async function POST(request: Request) {
       return noStoreJson(
         {
           success: false,
-          error: 'Shared session storage is not configured.',
-          code: 'MISSING_SESSION_STORE',
-          reasons: ['Add UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN to your deployment']
+          error: 'Service is temporarily unavailable. Please try again later.',
+          code: 'SERVICE_UNAVAILABLE',
+          reasons: ['Please try again in a few minutes.']
         },
         { status: 503 }
       );
@@ -155,7 +156,7 @@ export async function POST(request: Request) {
       ['GET', relayMetaKey(code)]
     ]);
     if (Number(rateCount) > 1800) {
-      return noStoreJson({ success: false, error: 'Relay rate limit exceeded.' }, { status: 429 });
+      return noStoreJson({ success: false, error: 'Relay rate limit exceeded.' }, { status: 429, headers: rateLimitHeaders() });
     }
     const rawSession = typeof rawSessionValue === 'string' ? rawSessionValue : null;
     if (

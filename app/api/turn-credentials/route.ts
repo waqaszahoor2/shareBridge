@@ -5,7 +5,7 @@ import {
   isSameOrigin,
   noStoreJson,
   normalizeSessionKey,
-  turnConfigDiagnostics
+  rateLimitHeaders
 } from '@/lib/server/security';
 import { authenticateSignal } from '@/lib/server/signalAuth';
 
@@ -24,7 +24,7 @@ export async function POST(request: Request) {
       return noStoreJson({ success: false, error: 'Invalid origin' }, { status: 403 });
     }
     if (!(await enforceRateLimit(request, 'turn', 60))) {
-      return noStoreJson({ success: false, error: 'Rate limit exceeded' }, { status: 429 });
+      return noStoreJson({ success: false, error: 'Rate limit exceeded' }, { status: 429, headers: rateLimitHeaders() });
     }
     let body: { code?: unknown; role?: unknown; token?: unknown };
     try {
@@ -47,8 +47,7 @@ export async function POST(request: Request) {
     return noStoreJson({
       success: true,
       relayAvailable: iceServers.length > 0,
-      iceServers,
-      ...(iceServers.length === 0 ? { turn: turnConfigDiagnostics() } : {})
+      iceServers
     });
   } catch (err) {
     console.error('Failed to generate TURN credentials:', err instanceof Error ? err.message : err);

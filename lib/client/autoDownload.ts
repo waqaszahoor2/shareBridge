@@ -65,3 +65,33 @@ export class AutoDownloadQueue {
     this.chain = Promise.resolve();
   }
 }
+
+/**
+ * Files that can run code on the receiving device are never downloaded
+ * automatically: the receiver must tap Download themselves, after a plain
+ * warning. Everything else keeps auto-downloading as before.
+ */
+export const RISKY_DOWNLOAD_EXTENSIONS: ReadonlySet<string> = new Set([
+  // Windows programs, installers and scripts
+  'exe', 'msi', 'msix', 'appx', 'bat', 'cmd', 'com', 'scr', 'pif', 'cpl',
+  'dll', 'sys', 'drv', 'ocx', 'msc', 'reg', 'inf', 'lnk', 'url', 'hta',
+  'vbs', 'vbe', 'js', 'jse', 'mjs', 'cjs', 'wsf', 'wsh', 'ps1', 'psm1',
+  'psc1', 'gadget',
+  // macOS / Linux programs, installers and scripts
+  'dmg', 'pkg', 'app', 'command', 'workflow', 'action', 'deb', 'rpm',
+  'run', 'sh', 'bash', 'zsh', 'fish',
+  // Mobile packages and cross-platform runnable archives
+  'apk', 'xapk', 'ipa', 'jar'
+]);
+
+export function isRiskyDownloadName(name: string): boolean {
+  // Windows ignores trailing dots/spaces, so "setup.exe." still runs.
+  const cleaned = name.trim().replace(/[. ]+$/, '');
+  const dot = cleaned.lastIndexOf('.');
+  if (dot <= 0 || dot === cleaned.length - 1) return false;
+  return RISKY_DOWNLOAD_EXTENSIONS.has(cleaned.slice(dot + 1).toLowerCase());
+}
+
+export function shouldAutoDownload(name: string): boolean {
+  return !isRiskyDownloadName(name);
+}

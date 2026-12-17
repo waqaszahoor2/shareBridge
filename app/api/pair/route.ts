@@ -1,4 +1,4 @@
-import { enforceRateLimit, isSameOrigin, noStoreJson } from '@/lib/server/security';
+import { enforceRateLimit, isSameOrigin, noStoreJson , rateLimitHeaders } from '@/lib/server/security';
 import { del, get, hasRedis, put } from '@/lib/server/store';
 
 export const runtime = 'nodejs';
@@ -14,11 +14,11 @@ export async function POST(request: Request) {
     }
 
     if (!hasRedis()) {
-      return noStoreJson({ success: false, error: 'Shared session storage is not configured.' }, { status: 503 });
+      return noStoreJson({ success: false, error: 'Service is temporarily unavailable. Please try again later.' }, { status: 503 });
     }
 
     if (!(await enforceRateLimit(request, 'pair', 90))) {
-      return noStoreJson({ success: false, error: 'Rate limit exceeded' }, { status: 429 });
+      return noStoreJson({ success: false, error: 'Rate limit exceeded' }, { status: 429, headers: rateLimitHeaders() });
     }
 
     let body: {

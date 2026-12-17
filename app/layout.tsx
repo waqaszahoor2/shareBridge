@@ -24,6 +24,16 @@ export const metadata: Metadata = {
   },
   description: 'Send files and text between devices. Private, secure, works across networks.',
   applicationName: 'Share Bridge',
+  manifest: '/manifest.webmanifest',
+  icons: {
+    icon: [
+      { url: '/favicon.svg', type: 'image/svg+xml' },
+      { url: '/icons/icon.svg', type: 'image/svg+xml' },
+      { url: '/icons/icon.svg', type: 'image/svg+xml' }
+    ],
+    apple: [{ url: '/icons/icon.svg', type: 'image/svg+xml' }]
+  },
+  appleWebApp: { capable: true, title: 'Share Bridge' },
   keywords: ['file transfer', 'send files', 'share files between devices'],
   robots: { index: true, follow: true },
   openGraph: {
@@ -32,12 +42,14 @@ export const metadata: Metadata = {
     url: 'https://sharebridge.my.id',
     siteName: 'Share Bridge',
     locale: 'en_US',
-    type: 'website'
+    type: 'website',
+    images: [{ url: '/icons/icon.svg', alt: 'Share Bridge' }]
   },
   twitter: {
     card: 'summary_large_image',
     title: 'Share Bridge — Send Files Between Devices',
-    description: 'Send files and text between devices. Works across networks.'
+    description: 'Send files and text between devices. Works across networks.',
+    images: ['/icons/icon.svg']
   }
 };
 

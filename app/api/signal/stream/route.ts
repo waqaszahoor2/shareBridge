@@ -1,4 +1,4 @@
-import { enforceRateLimit, isSameOrigin, noStoreJson, normalizeSessionKey } from '@/lib/server/security';
+import { enforceRateLimit, isSameOrigin, noStoreJson, normalizeSessionKey , rateLimitHeaders } from '@/lib/server/security';
 import { hasRedis } from '@/lib/server/store';
 import { authenticateSignal } from '@/lib/server/signalAuth';
 import { getSignalChannel, getSignalRealtime } from '@/lib/server/signalRealtime';
@@ -16,10 +16,10 @@ export async function POST(request: Request) {
     return noStoreJson({ success: false, error: 'Invalid request origin.' }, { status: 403 });
   }
   if (!hasRedis()) {
-    return noStoreJson({ success: false, error: 'Shared session storage is not configured.' }, { status: 503 });
+    return noStoreJson({ success: false, error: 'Service is temporarily unavailable. Please try again later.' }, { status: 503 });
   }
   if (!(await enforceRateLimit(request, 'signal-stream', 60))) {
-    return noStoreJson({ success: false, error: 'Signal stream rate limit exceeded.' }, { status: 429 });
+    return noStoreJson({ success: false, error: 'Signal stream rate limit exceeded.' }, { status: 429, headers: rateLimitHeaders() });
   }
 
   const contentLength = Number(request.headers.get('content-length') ?? '0');

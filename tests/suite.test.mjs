@@ -396,25 +396,30 @@ test('Sender approval progress sequence updates non-frozen status', () => {
   assert.equal(steps[3].percent, 90);
 });
 
-// Test 23: Browser Capability Detection
-test('Browser capability feature detection identifies missing WebRTC APIs', () => {
-  function checkCapabilities(hasWebRTC, hasDataChannel) {
-    const missing = [];
-    if (!hasWebRTC) missing.push('WebRTC P2P networking');
-    if (!hasDataChannel) missing.push('RTCDataChannel streaming');
-    return {
-      supported: hasWebRTC && hasDataChannel,
-      missing
-    };
-  }
+// Test 23: Browser Capability Detection (real module)
+// The default backup connection needs no WebRTC, so a browser without it
+// is still supported; only the optional direct connection is unavailable.
+test('capability: relay-only browser without WebRTC is supported', async () => {
+  const { evaluateCapabilities } = await import('../lib/client/capability.ts');
+  const base = {
+    hasWebRTC: true, hasDataChannel: true, hasStreams: true,
+    hasIndexedDB: true, hasFileSystemAccess: false,
+    hasFetch: true, hasSecureCrypto: true, hasBlob: true
+  };
+  const full = evaluateCapabilities(base);
+  assert.equal(full.supported, true);
+  assert.equal(full.directSupported, true);
+  assert.equal(full.missing.length, 0);
 
-  const supportedCaps = checkCapabilities(true, true);
-  assert.equal(supportedCaps.supported, true);
-  assert.equal(supportedCaps.missing.length, 0);
+  const noWebRtc = evaluateCapabilities({ ...base, hasWebRTC: false, hasDataChannel: false });
+  assert.equal(noWebRtc.supported, true, 'backup connection must work without WebRTC');
+  assert.equal(noWebRtc.relaySupported, true);
+  assert.equal(noWebRtc.directSupported, false);
+  assert.equal(noWebRtc.missing.length, 0);
 
-  const restrictedCaps = checkCapabilities(true, false);
-  assert.equal(restrictedCaps.supported, false);
-  assert.equal(restrictedCaps.missing[0], 'RTCDataChannel streaming');
+  const noCrypto = evaluateCapabilities({ ...base, hasSecureCrypto: false });
+  assert.equal(noCrypto.supported, false);
+  assert.ok(noCrypto.missing.length > 0);
 });
 
 // Test 24: Synchronous stateRef Updating
@@ -735,7 +740,7 @@ test('zero-knowledge secret hashing, ECDH AES-256-GCM encryption, and frame pack
 test('server security module enforces constant-time SHA-256 verification and key normalization', async () => {
   const source = (await readFile(new URL('../lib/server/security.ts', import.meta.url), 'utf8'))
     .replace(/^import 'server-only';\r?\n/, '')
-    .replace("import { incrementWithTtl } from './store';", 'const incrementWithTtl = async () => 1;');
+    .replace("import { get, incrementWithTtl } from './store';", 'const incrementWithTtl = async () => 1; const get = async () => null;');
   const javascript = ts.transpile(source, {
     module: ts.ModuleKind.ES2022,
     target: ts.ScriptTarget.ES2022
@@ -899,7 +904,7 @@ test('encryptFramePayload uses a fresh IV for identical plaintext, stream and se
 test('turn diagnostics accept aliases, reject placeholders, and report missing names only', async () => {
   const source = (await readFile(new URL('../lib/server/security.ts', import.meta.url), 'utf8'))
     .replace(/^import 'server-only';\r?\n/, '')
-    .replace("import { incrementWithTtl } from './store';", 'const incrementWithTtl = async () => 1;');
+    .replace("import { get, incrementWithTtl } from './store';", 'const incrementWithTtl = async () => 1; const get = async () => null;');
   const javascript = ts.transpile(source, { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 });
   const sec = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
   const names = ['TURN_SECRET','TURN_SHARED_SECRET','TURN_STATIC_AUTH_SECRET','COTURN_SECRET','TURN_URLS','TURN_URL','TURN_SERVER_URL','TURN_SERVERS','NEXT_PUBLIC_TURN_URL','NEXT_PUBLIC_TURN_URLS','TURN_USERNAME','TURN_USER','NEXT_PUBLIC_TURN_USERNAME','TURN_CREDENTIAL','TURN_PASSWORD','NEXT_PUBLIC_TURN_CREDENTIAL','NEXT_PUBLIC_TURN_PASSWORD'];
@@ -987,8 +992,10 @@ test('visible frontend copy contains no backend or connection internals', async 
       assert.ok(!banned.test(node), `${file} JSX text leaks internals: ${node}`);
     }
   }
-  const badge = await readFile(new URL('../components/ConnectionPathBadge.tsx', import.meta.url), 'utf8');
-  assert.ok(badge.includes('return null'), 'connection badge must not render route/crypto chips');
+  const { access } = await import('node:fs/promises');
+  await assert.rejects(access(new URL('../components/ConnectionPathBadge.tsx', import.meta.url)));
+  const progress = await readFile(new URL('../components/TransferProgress.tsx', import.meta.url), 'utf8');
+  assert.ok(!progress.includes('ConnectionPathBadge'), 'progress must not render route/crypto chips');
 });
 
 // Test 49: stalled direct path (channels open, 0 bytes) switches to backup
@@ -1391,4 +1398,199 @@ test('improvements: ETA format, concurrency, multi-file, chunk parts', async () 
   const readme = await readFile(new URL('../README.md', import.meta.url), 'utf8');
   assert.ok(readme.includes('Large Files & Storage Bounds'));
   assert.ok(readme.includes('128MB per file'));
+});
+
+// Test 57: audit round — executable auto-download guard
+test('risky files never auto-download; normal files still do', async () => {
+  const { isRiskyDownloadName, shouldAutoDownload } = await import('../lib/client/autoDownload.ts');
+  for (const name of [
+    'setup.exe', 'SETUP.EXE', 'invoice.pdf.exe', 'setup.exe.', 'setup.exe ',
+    'a.msi', 'a.bat', 'a.cmd', 'a.sh', 'a.ps1', 'a.apk', 'a.dmg', 'a.pkg',
+    'a.scr', 'a.com', 'a.vbs', 'a.js', 'a.jar', 'a.app', 'a.deb', 'a.hta', 'a.lnk'
+  ]) {
+    assert.equal(isRiskyDownloadName(name), true, name);
+    assert.equal(shouldAutoDownload(name), false, name);
+  }
+  for (const name of [
+    'photo.jpg', 'notes.txt', 'report.pdf', 'archive.zip', 'song.mp3',
+    'video.mp4', 'shared-note.txt', 'data.bin', 'no-extension', '.hidden',
+    'executable', 'my.exe.notes.txt'
+  ]) {
+    assert.equal(isRiskyDownloadName(name), false, name);
+    assert.equal(shouldAutoDownload(name), true, name);
+  }
+  const receive = await readFile(new URL('../components/ReceiveFlow.tsx', import.meta.url), 'utf8');
+  assert.ok(receive.includes('shouldAutoDownload(context.meta.name)'));
+  assert.ok(receive.includes('it was not downloaded automatically'));
+  assert.ok(receive.includes('Only download it if you trust it.'));
+  // Manual download remains available for risky files.
+  assert.ok(receive.includes('onClick={() => triggerFileDownload(file.blob, file.name)}'));
+});
+
+// Test 58: audit round — safety number derivation
+test('safety number is identical on both sides and changes with the keys', async () => {
+  const { deriveSafetyNumber } = await import('../lib/client/safetyNumber.ts');
+  const cryptoMod = await import('../lib/crypto/sessionCrypto.ts');
+  const alice = await cryptoMod.generateEcdhKeyPair();
+  const bob = await cryptoMod.generateEcdhKeyPair();
+  const mallory = await cryptoMod.generateEcdhKeyPair();
+  const alicePub = await cryptoMod.exportPublicKeyJwk(alice.publicKey);
+  const bobPub = await cryptoMod.exportPublicKeyJwk(bob.publicKey);
+  const malloryPub = await cryptoMod.exportPublicKeyJwk(mallory.publicKey);
+
+  const senderView = await deriveSafetyNumber(alicePub, bobPub);
+  const receiverView = await deriveSafetyNumber(bobPub, alicePub);
+  assert.equal(senderView, receiverView, 'both devices must show the same number');
+  assert.match(senderView, /^\d{3} \d{3}$/);
+
+  // A substituted key (server swap) produces a different number.
+  assert.notEqual(await deriveSafetyNumber(alicePub, malloryPub), senderView);
+  assert.notEqual(await deriveSafetyNumber(malloryPub, bobPub), senderView);
+
+  // Wiring: shown on both flows with plain text, never blocking.
+  for (const file of ['../components/SendFlow.tsx', '../components/ReceiveFlow.tsx']) {
+    const text = await readFile(new URL(file, import.meta.url), 'utf8');
+    assert.ok(text.includes('deriveSafetyNumber'), file);
+    assert.ok(text.includes('<SafetyNumber'), file);
+  }
+  const badge = await readFile(new URL('../components/SafetyNumber.tsx', import.meta.url), 'utf8');
+  assert.ok(badge.includes('Make sure this number matches on both devices.'));
+});
+
+// Test 59: audit round — public responses leak no deployment internals
+test('health and error responses expose no env names or store internals', async () => {
+  const { readdir } = await import('node:fs/promises');
+  const health = await readFile(new URL('../app/api/health/route.ts', import.meta.url), 'utf8');
+  assert.ok(health.includes("status: reachable ? 'ok' : 'degraded'"));
+  for (const banned of ['turnConfigDiagnostics', 'redis', 'sessionStore', 'relayFallback']) {
+    assert.ok(!health.includes(banned), `health leaks ${banned}`);
+  }
+  const files = [];
+  for (const entry of await readdir(new URL('../app/api', import.meta.url), { recursive: true })) {
+    if (String(entry).endsWith('.ts')) files.push(`../app/api/${entry}`);
+  }
+  assert.ok(files.length >= 9);
+  for (const file of files) {
+    const text = await readFile(new URL(file, import.meta.url), 'utf8');
+    assert.ok(!/UPSTASH|KV_REST|MISSING_SESSION_STORE|turnConfigDiagnostics/.test(text), `${file} leaks internals`);
+  }
+});
+
+// Test 60: audit round — rate-limit helpers, origin, client IP, join throttle
+test('rate-limit Retry-After, origin tightening, IP trust, per-code join throttle', async () => {
+  const store = new Map();
+  const source = (await readFile(new URL('../lib/server/security.ts', import.meta.url), 'utf8'))
+    .replace(/^import 'server-only';\r?\n/, '')
+    .replace(
+      "import { get, incrementWithTtl } from './store';",
+      `const __store = globalThis.__sbTestStore;
+       const get = async (k) => __store.get(k) ?? null;
+       const incrementWithTtl = async (k) => { const v = Number(__store.get(k) ?? '0') + 1; __store.set(k, String(v)); return v; };`
+    );
+  globalThis.__sbTestStore = store;
+  try {
+    const javascript = ts.transpile(source, { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 });
+    const sec = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+
+    // Retry-After counts down to the next minute window.
+    assert.equal(sec.rateLimitRetryAfterSeconds(0), 60);
+    assert.equal(sec.rateLimitRetryAfterSeconds(59_500), 1);
+    assert.deepEqual(sec.rateLimitHeaders(30_000), { 'Retry-After': '30' });
+
+    // Origin: browsers send it on POST; missing Origin is rejected unless
+    // fetch metadata says same-origin. Spoofed x-forwarded-host loses to Host.
+    const req = (headers) => new Request('https://sharebridge.my.id/api/session/join', { method: 'POST', headers });
+    assert.equal(sec.isSameOrigin(req({ origin: 'https://sharebridge.my.id', host: 'sharebridge.my.id' })), true);
+    assert.equal(sec.isSameOrigin(req({ origin: 'https://evil.example', host: 'sharebridge.my.id' })), false);
+    assert.equal(sec.isSameOrigin(req({ host: 'sharebridge.my.id' })), false);
+    assert.equal(sec.isSameOrigin(req({ host: 'sharebridge.my.id', 'sec-fetch-site': 'same-origin' })), true);
+    assert.equal(sec.isSameOrigin(req({ host: 'sharebridge.my.id', 'sec-fetch-site': 'cross-site' })), false);
+    assert.equal(sec.isSameOrigin(req({
+      origin: 'https://evil.example', host: 'sharebridge.my.id', 'x-forwarded-host': 'evil.example'
+    })), false);
+
+    // Client IP: platform header wins; fallback takes the last proxy hop.
+    assert.equal(sec.getClientIp(req({ 'x-vercel-forwarded-for': '1.2.3.4', 'x-forwarded-for': '9.9.9.9' })), '1.2.3.4');
+    assert.equal(sec.getClientIp(req({ 'x-forwarded-for': '9.9.9.9, 5.6.7.8' })), '5.6.7.8');
+    assert.equal(sec.getClientIp(req({})), 'unknown');
+
+    // Per-code failed-join throttle: backoff only after the limit, capped.
+    assert.equal(sec.joinFailureRetryAfterSeconds(0), 0);
+    assert.equal(sec.joinFailureRetryAfterSeconds(sec.JOIN_FAILURE_LIMIT - 1), 0);
+    assert.equal(sec.joinFailureRetryAfterSeconds(sec.JOIN_FAILURE_LIMIT), 30);
+    assert.equal(sec.joinFailureRetryAfterSeconds(sec.JOIN_FAILURE_LIMIT + 1), 60);
+    assert.equal(sec.joinFailureRetryAfterSeconds(10_000), 300);
+    assert.equal(await sec.failedJoinCount('123456'), 0);
+    for (let i = 0; i < sec.JOIN_FAILURE_LIMIT; i += 1) await sec.recordFailedJoin('123456');
+    assert.equal(await sec.failedJoinCount('123456'), sec.JOIN_FAILURE_LIMIT);
+    assert.ok(sec.joinFailureRetryAfterSeconds(await sec.failedJoinCount('123456')) > 0);
+    assert.equal(await sec.failedJoinCount('654321'), 0, 'other codes are unaffected');
+    // Counter keys are hashed, never the raw code.
+    assert.ok(![...store.keys()].some((k) => k.includes('123456')));
+  } finally {
+    delete globalThis.__sbTestStore;
+  }
+
+  // Wiring: every 429 carries Retry-After; join throttle exempts legit resume.
+  const { readdir } = await import('node:fs/promises');
+  for (const entry of await readdir(new URL('../app/api', import.meta.url), { recursive: true })) {
+    if (!String(entry).endsWith('.ts')) continue;
+    const text = await readFile(new URL(`../app/api/${entry}`, import.meta.url), 'utf8');
+    for (const match of text.matchAll(/status: 429[^}]*\}/g)) {
+      assert.ok(match[0].includes('Retry-After') || match[0].includes('rateLimitHeaders()'),
+        `429 without Retry-After in ${entry}: ${match[0]}`);
+    }
+  }
+  const join = await readFile(new URL('../app/api/session/join/route.ts', import.meta.url), 'utf8');
+  assert.ok(join.includes('if (!isLegitimateResume)'));
+  assert.ok(join.includes('recordFailedJoin(code)'));
+  assert.ok(join.includes("'Retry-After': String(retryAfter)"));
+});
+
+// Test 61: audit round — PWA manifest/icons/OG, dead code, CI, honest limits
+test('manifest, icons, OG metadata, dead files gone, CI workflow', async () => {
+  const { access } = await import('node:fs/promises');
+  const manifest = JSON.parse(await readFile(new URL('../public/manifest.webmanifest', import.meta.url), 'utf8'));
+  assert.equal(manifest.short_name, 'Share Bridge');
+  assert.equal(manifest.display, 'standalone');
+  assert.ok(manifest.icons.length >= 1);
+  assert.ok(manifest.icons.some((i) => i.src === '/icons/icon.svg' && i.purpose === 'maskable'));
+  for (const icon of manifest.icons) {
+    await access(new URL(`../public${icon.src}`, import.meta.url));
+  }
+  await access(new URL('../public/icons/icon.svg', import.meta.url));
+  
+
+  const layout = await readFile(new URL('../app/layout.tsx', import.meta.url), 'utf8');
+  assert.ok(layout.includes("manifest: '/manifest.webmanifest'"));
+  assert.ok(layout.includes("/icons/icon.svg"));
+  assert.ok(layout.includes("images: ['/icons/icon.svg']"));
+  // No caching service worker: the self-destruct worker stays as-is.
+  const sw = await readFile(new URL('../public/sw.js', import.meta.url), 'utf8');
+  assert.ok(sw.includes('unregister'));
+  assert.ok(!sw.includes("addEventListener('fetch'"));
+
+  for (const gone of ['../lib/codeUtils.ts', '../components/ConnectionPathBadge.tsx']) {
+    await assert.rejects(access(new URL(gone, import.meta.url)), gone);
+  }
+
+  const ci = await readFile(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  for (const step of ['npm ci', 'npm test', 'npm run typecheck', 'npm run validate', 'npm run build']) {
+    assert.ok(ci.includes(step), `CI missing ${step}`);
+  }
+  assert.ok(ci.includes('pull_request'));
+
+  // Settings warning + history clear + large-file warning + share fallback.
+  const settings = await readFile(new URL('../components/ThemeSettings.tsx', import.meta.url), 'utf8');
+  assert.ok(settings.includes('Backup connection is off'));
+  const history = await readFile(new URL('../components/TransferHistory.tsx', import.meta.url), 'utf8');
+  assert.ok(history.includes('Clear history'));
+  assert.ok(history.includes('clearTransferHistory'));
+  const send = await readFile(new URL('../components/SendFlow.tsx', import.meta.url), 'utf8');
+  assert.ok(send.includes('128 * 1024 * 1024'));
+  assert.ok(send.includes('may need Chrome or a save folder'));
+  const receive = await readFile(new URL('../components/ReceiveFlow.tsx', import.meta.url), 'utf8');
+  assert.ok(receive.includes('Share / Save'));
+  assert.ok(receive.includes('navigator.canShare'));
+  assert.ok(receive.includes('directSupported'));
 });

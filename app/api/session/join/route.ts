@@ -1,4 +1,4 @@
-import { createSecret, enforceRateLimit, hashSecret, isSameOrigin, noStoreJson, normalizeSessionKey, PROVISIONAL_CLAIM_TTL_SECONDS, safeSecretEquals, SESSION_TTL_SECONDS } from '@/lib/server/security';
+import { createSecret, enforceRateLimit, failedJoinCount, hashSecret, isSameOrigin, joinFailureRetryAfterSeconds, noStoreJson, normalizeSessionKey, PROVISIONAL_CLAIM_TTL_SECONDS, recordFailedJoin, safeSecretEquals, SESSION_TTL_SECONDS, rateLimitHeaders } from '@/lib/server/security';
 import { get, hasRedis, put, putIfAbsent } from '@/lib/server/store';
 import { extendSessionTtl } from '@/lib/server/sessionKeys';
 import type { FileMeta } from '@/lib/types';
@@ -32,13 +32,9 @@ export async function POST(request: Request) {
       return noStoreJson(
         {
           success: false,
-          error: 'Shared session storage is not configured.',
-          code: 'MISSING_SESSION_STORE',
-          reasons: [
-            'Add UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN to your deployment',
-            'or connect a Vercel KV / Upstash Redis store before testing cross-browser transfer',
-            'Browser-to-browser transfer requires a shared server-side session store'
-          ]
+          error: 'Service is temporarily unavailable. Please try again later.',
+          code: 'SERVICE_UNAVAILABLE',
+          reasons: ['Please try again in a few minutes.']
         },
         { status: 503 }
       );
@@ -52,7 +48,7 @@ export async function POST(request: Request) {
           code: 'RATE_LIMITED',
           reasons: ['Rate limit exceeded. Please wait a minute and try again.']
         },
-        { status: 429 }
+        { status: 429, headers: rateLimitHeaders() }
       );
     }
 
@@ -191,26 +187,49 @@ export async function POST(request: Request) {
     let receiverId: string;
     let receiverToken: string;
 
+    let existingClaim: StoredReceiverClaim | null = null;
     if (existingClaimRaw) {
-      let existingClaim: StoredReceiverClaim | null = null;
       try {
         existingClaim = JSON.parse(existingClaimRaw) as StoredReceiverClaim;
       } catch {
         existingClaim = { receiverId: '', tokenHash: existingClaimRaw, claimedAt: Date.now(), status: 'pending_approval' };
       }
+    }
 
-      const isSameReceiverToken =
-        resumeTokenParam && existingClaim?.tokenHash
-          ? safeSecretEquals(resumeTokenParam, existingClaim.tokenHash)
-          : false;
+    const isSameReceiverToken =
+      resumeTokenParam && existingClaim?.tokenHash
+        ? safeSecretEquals(resumeTokenParam, existingClaim.tokenHash)
+        : false;
 
-      const isSameReceiverId =
-        receiverIdParam && existingClaim?.receiverId ? receiverIdParam === existingClaim.receiverId : true;
+    const isSameReceiverId =
+      receiverIdParam && existingClaim?.receiverId ? receiverIdParam === existingClaim.receiverId : true;
 
-      if (isSameReceiverToken && isSameReceiverId) {
+    const isLegitimateResume = Boolean(existingClaimRaw) && isSameReceiverToken && isSameReceiverId;
+
+    // Per-code throttle: repeated failed joins against this code (from any
+    // addresses) back off. A receiver resuming with the real token is
+    // exempt, so other people's failures cannot lock them out.
+    if (!isLegitimateResume) {
+      const retryAfter = joinFailureRetryAfterSeconds(await failedJoinCount(code));
+      if (retryAfter > 0) {
+        return noStoreJson(
+          {
+            success: false,
+            error: 'Too many attempts for this code. Please wait and try again.',
+            code: 'RATE_LIMITED',
+            reasons: ['Please wait a few minutes, or ask the sender for a new code.']
+          },
+          { status: 429, headers: { 'Retry-After': String(retryAfter) } }
+        );
+      }
+    }
+
+    if (existingClaimRaw) {
+      if (isLegitimateResume && existingClaim) {
         receiverId = existingClaim.receiverId || receiverIdParam || `rec_${createSecret().slice(0, 16)}`;
         receiverToken = resumeTokenParam;
       } else {
+        await recordFailedJoin(code);
         return noStoreJson(
           {
             success: false,
@@ -226,6 +245,7 @@ export async function POST(request: Request) {
       }
     } else {
       if (['approved', 'signaling', 'connected', 'transferring'].includes(sessionObj.status || '')) {
+        await recordFailedJoin(code);
         return noStoreJson(
           {
             success: false,
@@ -256,6 +276,7 @@ export async function POST(request: Request) {
       );
 
       if (!claimed) {
+        await recordFailedJoin(code);
         return noStoreJson(
           {
             success: false,

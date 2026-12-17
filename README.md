@@ -108,7 +108,7 @@ For production deployments on Vercel:
 1. Connect your repository to Vercel.
 2. Add an **Upstash Redis** integration from Vercel Marketplace (or set `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`).
 3. Optionally configure a TURN service for faster direct cross-network connections. Set `TURN_SECRET` and `TURN_URLS` (Production environment), or static `NEXT_PUBLIC_TURN_URL` + `NEXT_PUBLIC_TURN_USERNAME` + `NEXT_PUBLIC_TURN_CREDENTIAL`. Without TURN, the encrypted relay fallback still completes cross-network transfers.
-4. Deploy to production (redeploy after changing env vars). Check `/api/health` — its `turn` field lists which TURN env names the deployment can see (names only, never values), so misnamed or Preview-only variables are easy to spot.
+4. Deploy to production (redeploy after changing env vars). Check `/api/health` — it reports only `status: ok` or `degraded`; deployment internals (store type, env var names) are deliberately not exposed on this public endpoint.
 
 The frontend deliberately shows only simple status text (Connecting…, Waiting for other device…, Resuming…, Transfer complete) and never exposes connection internals.
 

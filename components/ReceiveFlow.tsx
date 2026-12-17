@@ -54,7 +54,8 @@ import {
 } from '@/lib/client/relay';
 import type { RelayEvent, RelayState } from '@/lib/relay/protocol';
 import { triggerFileDownload, validateIncomingManifest } from '@/lib/webrtc/receiver';
-import { AutoDownloadQueue } from '@/lib/client/autoDownload';
+import { AutoDownloadQueue, isRiskyDownloadName, shouldAutoDownload } from '@/lib/client/autoDownload';
+import { deriveSafetyNumber } from '@/lib/client/safetyNumber';
 import { assembleChunkParts } from '@/lib/client/chunkParts';
 import { checkBrowserCapabilities } from '@/lib/client/capability';
 import { clearSessionSnapshot, readSessionSnapshot, writeSessionSnapshot } from '@/lib/client/sessionStorage';
@@ -92,6 +93,7 @@ import FileMetadata from './FileMetadata';
 import FilePreview from './FilePreview';
 import { IconArrowLeft, IconCheck, IconCopy, IconDevices, IconDownload, IconFolder } from './Icons';
 import ReceiverJoin from './ReceiverJoin';
+import SafetyNumber from './SafetyNumber';
 import ToastNotification, { ToastMessage } from './ToastNotification';
 import TransferProgress from './TransferProgress';
 import WorkflowSidebar from './WorkflowSidebar';
@@ -201,6 +203,8 @@ export default function ReceiveFlow() {
   const [pairedInvites, setPairedInvites] = useState<IncomingPairInvite[]>([]);
   const [remotePeerDevice, setRemotePeerDevice] = useState<PairedDevice | null>(null);
   const [pairSaved, setPairSaved] = useState(false);
+  const [safetyNumber, setSafetyNumber] = useState('');
+  const [supportsShare, setSupportsShare] = useState(false);
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const parallelPcsRef = useRef<Record<number, { pc: RTCPeerConnection; channel: RTCDataChannel; pendingIce: RTCIceCandidateInit[] }>>({});
@@ -513,14 +517,21 @@ export default function ReceiveFlow() {
         typeof (window as Window & { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function'
     );
 
+    // The backup connection needs no WebRTC, so only a browser missing the
+    // basics (secure connection support / file handling) is turned away.
     const caps = checkBrowserCapabilities();
     if (!caps.supported) {
       setError('This browser is not supported.');
       setErrorReasons([
-        'This browser cannot connect. Please open the link in Chrome or Safari.',
-        'Please open Share Bridge in Google Chrome, Mozilla Firefox, Microsoft Edge, or Samsung Internet'
+        'This browser cannot connect safely. Please open the link in a newer browser.',
+        'Please open Share Bridge in Google Chrome, Mozilla Firefox, Microsoft Edge, Safari, or Samsung Internet'
       ]);
     }
+    setSupportsShare(
+      typeof navigator !== 'undefined' &&
+        typeof navigator.share === 'function' &&
+        typeof navigator.canShare === 'function'
+    );
 
     const handleVisibilityChange = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
@@ -746,6 +757,15 @@ export default function ReceiveFlow() {
     // delivered manifest with zero bytes. Direct only if backup is off.
     if (readSettings().allowRelayFallback) {
       setPeerStatus('Waiting for other device...');
+      return;
+    }
+    if (!checkBrowserCapabilities().directSupported) {
+      // Backup connection is off and this browser cannot connect directly.
+      setPeerStatus('Not connected');
+      setError('This browser cannot connect directly.');
+      setErrorReasons([
+        'Turn on the backup connection in Settings, or open Share Bridge in a newer browser.'
+      ]);
       return;
     }
 
@@ -1180,6 +1200,9 @@ export default function ReceiveFlow() {
       const signature = identity
         ? await signDeviceChallenge(identity.ecdsaPrivateKey, JSON.stringify(pubJwk)).catch(() => undefined)
         : undefined;
+      void deriveSafetyNumber(pubJwk, relay.senderPublicKey)
+        .then(setSafetyNumber)
+        .catch(() => undefined);
       const credentials = relayCredentials(session);
       await withRelayRetry(
         () =>
@@ -1563,6 +1586,9 @@ export default function ReceiveFlow() {
         }
 
         const pubJwk = await exportPublicKeyJwk(receiverPair.publicKey);
+        void deriveSafetyNumber(pubJwk, message.publicKey)
+          .then(setSafetyNumber)
+          .catch(() => undefined);
         const identity = localIdentityRef.current;
         const sig = identity
           ? await signDeviceChallenge(identity.ecdsaPrivateKey, JSON.stringify(pubJwk)).catch(() => undefined)
@@ -1853,28 +1879,38 @@ export default function ReceiveFlow() {
         ...files.filter((file) => file.id !== context.meta.id),
         { id: context.meta.id, name: context.meta.name, blob: downloadableBlob }
       ]);
-      setToast({ id: Date.now().toString(), type: 'success', text: 'Downloading to your device...' });
-      void autoDownloadQueueRef.current
-        ?.enqueue(context.meta.id, downloadableBlob, context.meta.name)
-        .then((triggered) => {
-          if (triggered) {
-            // Browsers give no confirmation and may block downloads
-            // without a tap, so never claim "saved" — point at the
-            // manual button if nothing appears.
+      if (!shouldAutoDownload(context.meta.name)) {
+        // Programs and scripts are never saved automatically; the manual
+        // Download button below is the only way, after this warning.
+        setToast({
+          id: Date.now().toString(),
+          type: 'error',
+          text: 'This file can run on your device, so it was not downloaded automatically. Tap Download below only if you trust it.'
+        });
+      } else {
+        setToast({ id: Date.now().toString(), type: 'success', text: 'Downloading to your device...' });
+        void autoDownloadQueueRef.current
+          ?.enqueue(context.meta.id, downloadableBlob, context.meta.name)
+          .then((triggered) => {
+            if (triggered) {
+              // Browsers give no confirmation and may block downloads
+              // without a tap, so never claim "saved" — point at the
+              // manual button if nothing appears.
+              setToast({
+                id: Date.now().toString(),
+                type: 'success',
+                text: 'Downloading to your device... If it does not appear, tap Download below.'
+              });
+            }
+          })
+          .catch(() => {
             setToast({
               id: Date.now().toString(),
-              type: 'success',
-              text: 'Downloading to your device... If it does not appear, tap Download below.'
+              type: 'error',
+              text: 'Tap Download below to save your file.'
             });
-          }
-        })
-        .catch(() => {
-          setToast({
-            id: Date.now().toString(),
-            type: 'error',
-            text: 'Tap Download below to save your file.'
           });
-        });
+      }
       if (storage && blob.size <= 32 * 1024 * 1024) {
         await storage.cleanup?.();
       } else if (storage?.cleanup) {
@@ -2075,6 +2111,24 @@ export default function ReceiveFlow() {
     setToast({ id: Date.now().toString(), type: 'success', text: `Paired with ${remotePeerDevice.deviceName}` });
   }
 
+  async function shareReceivedFile(file: ReceivedDownload) {
+    // iPhone/iPad Safari may block automatic downloads and has no save
+    // folder picker; the share sheet is its way to save a file.
+    try {
+      const shareFile = new File([file.blob], file.name, {
+        type: file.blob.type || 'application/octet-stream'
+      });
+      if (navigator.canShare?.({ files: [shareFile] })) {
+        await navigator.share({ files: [shareFile] });
+      } else {
+        setToast({ id: Date.now().toString(), type: 'error', text: 'Tap Download below to save your file.' });
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      setToast({ id: Date.now().toString(), type: 'error', text: 'Tap Download below to save your file.' });
+    }
+  }
+
   function resetToStart() {
     userCancelledRef.current = true;
     relayWatcherActiveRef.current = false;
@@ -2087,6 +2141,7 @@ export default function ReceiveFlow() {
     setIncoming([]);
     setReceivedTexts({});
     setReceivedDownloads([]);
+    setSafetyNumber('');
     autoDownloadQueueRef.current?.reset();
     setTotalReceived(0);
     speedTrackerRef.current.reset(0, performance.now());
@@ -2133,6 +2188,8 @@ export default function ReceiveFlow() {
         </div>
 
         <ConnectionStatus state={state} peerStatus={peerStatus} />
+
+        {safetyNumber && state !== 'idle' && <SafetyNumber value={safetyNumber} />}
 
         {error && (
           <ErrorMessage
@@ -2270,7 +2327,23 @@ export default function ReceiveFlow() {
                 <div className="downloadList">
                   {receivedDownloads.map((file) => (
                     <div key={file.id} className="downloadItemRow">
-                      <span>{file.name}</span>
+                      <span>
+                        {file.name}
+                        {isRiskyDownloadName(file.name) && (
+                          <small className="riskyFileWarning">
+                            This file can run on your device. Only download it if you trust it.
+                          </small>
+                        )}
+                      </span>
+                      {supportsShare && (
+                        <button
+                          type="button"
+                          className="button buttonGhost buttonSmall"
+                          onClick={() => void shareReceivedFile(file)}
+                        >
+                          <span>Share / Save</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="button buttonGhost buttonSmall"
