@@ -168,6 +168,24 @@ export async function importEcdhPublicKey(jwk: JsonWebKey): Promise<CryptoKey> {
   );
 }
 
+/**
+ * The link secret is mixed into key derivation only when BOTH sides hold
+ * it. The sender always generates it, but a receiver who joins by typing
+ * the 6-digit code never sees it: deriving with the secret on the sender
+ * and without it on the receiver produces different AES keys, so every
+ * chunk fails GCM decryption (live codes 796-737/526-969: sender 100%,
+ * receiver 0 bytes, silent retry loop). The receiver therefore reports
+ * `secretKnown` on accept/handshake and the sender agrees to derive
+ * without the secret when the receiver does not hold it. Link joins keep
+ * the secret binding; code joins rely on ECDH + sender approval.
+ */
+export function agreedSessionSecret(
+  sessionSecret: string | undefined,
+  receiverSecretKnown: boolean | undefined
+): string | undefined {
+  return receiverSecretKnown === true && sessionSecret ? sessionSecret : undefined;
+}
+
 export async function deriveSessionAesKey(
   localPrivateKey: CryptoKey,
   remotePublicKey: CryptoKey,

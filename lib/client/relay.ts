@@ -125,9 +125,15 @@ export function relayAccept(
   credentials: RelayCredentials,
   receiverPublicKey: JsonWebKey,
   resumeOffsets: Record<string, number>,
-  identity?: RelayIdentity
+  identity?: RelayIdentity,
+  secretKnown = false
 ) {
-  return relayRequest(credentials, 'accept', { receiverPublicKey, resumeOffsets, identity });
+  return relayRequest(credentials, 'accept', {
+    receiverPublicKey,
+    resumeOffsets,
+    identity,
+    receiverSecretKnown: secretKnown
+  });
 }
 
 export function arrayBufferToBase64(buffer: ArrayBuffer): string {

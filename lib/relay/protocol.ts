@@ -60,6 +60,8 @@ export type RelayState = {
   status: RelayStatus;
   senderPublicKey: JsonWebKey;
   receiverPublicKey?: JsonWebKey;
+  /** True only when receiver joined via link and holds the session secret. */
+  receiverSecretKnown?: boolean;
   senderIdentity?: RelayIdentity;
   receiverIdentity?: RelayIdentity;
   manifest: FileMeta[];

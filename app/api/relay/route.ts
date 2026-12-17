@@ -41,6 +41,7 @@ type RelayBody = {
   token?: string;
   senderPublicKey?: unknown;
   receiverPublicKey?: unknown;
+  receiverSecretKnown?: unknown;
   identity?: unknown;
   manifest?: unknown;
   resumeOffsets?: unknown;
@@ -63,6 +64,7 @@ function publicState(meta: RelayState | null) {
     status: meta.status,
     senderPublicKey: meta.senderPublicKey,
     receiverPublicKey: meta.receiverPublicKey,
+    receiverSecretKnown: meta.receiverSecretKnown === true,
     senderIdentity: meta.senderIdentity,
     receiverIdentity: meta.receiverIdentity,
     manifest: meta.manifest,
@@ -245,6 +247,10 @@ export async function POST(request: Request) {
             { status: 409 }
           );
         }
+        if (typeof body.receiverSecretKnown === 'boolean') {
+          meta.receiverSecretKnown = body.receiverSecretKnown;
+          await saveMeta(code, meta);
+        }
         await extendSessionTtl(code, session);
         return noStoreJson({ success: true, relay: publicState(meta) });
       }
@@ -259,6 +265,7 @@ export async function POST(request: Request) {
           );
         }
         meta.status = 'accepted';
+        meta.receiverSecretKnown = body.receiverSecretKnown === true;
         await saveMeta(code, meta);
         await extendSessionTtl(code, session);
         return noStoreJson({ success: true, relay: publicState(meta) });
@@ -276,6 +283,7 @@ export async function POST(request: Request) {
         x: body.receiverPublicKey.x,
         y: body.receiverPublicKey.y
       };
+      meta.receiverSecretKnown = body.receiverSecretKnown === true;
       meta.receiverIdentity = sanitizeRelayIdentity(body.identity);
       meta.resumeOffsets = validateResumeOffsets(body.resumeOffsets, meta.manifest);
       await saveMeta(code, meta);

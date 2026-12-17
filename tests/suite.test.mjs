@@ -1149,3 +1149,36 @@ test('offline device waits and resumes; backup-only; 100% is not failure', async
   assert.ok(relayRoute.includes('Revive after a disconnect/cancel race, preserving ackedSeq'));
   assert.ok(relayRoute.includes('Polling doubles as heartbeat'));
 });
+
+// Test 53: code-only receiver key agreement (live 796-737 root cause)
+test('receiver joining by code derives same key as sender', async () => {
+  const c = await import('../lib/crypto/sessionCrypto.ts');
+  const secret = c.generateSessionSecret();
+  assert.equal(c.agreedSessionSecret(secret, true), secret);
+  assert.equal(c.agreedSessionSecret(secret, false), undefined);
+  assert.equal(c.agreedSessionSecret(secret, undefined), undefined);
+  assert.equal(c.agreedSessionSecret(undefined, true), undefined);
+  // End-to-end crypto: code-only receiver (no secret) + sender agreeing
+  // to derive without it decrypts; old mismatched derivation throws.
+  const sPair = await c.generatePersistableEcdhKeyPair();
+  const rPair = await c.generatePersistableEcdhKeyPair();
+  const plain = new TextEncoder().encode('sharebridge-test');
+  const senderKey = await c.deriveSessionAesKey(
+    sPair.privateKey, rPair.publicKey, c.agreedSessionSecret(secret, false));
+  const receiverKey = await c.deriveSessionAesKey(rPair.privateKey, sPair.publicKey, undefined);
+  const frame = await c.encryptFramePayload(senderKey, plain);
+  assert.deepEqual(await c.decryptFramePayload(receiverKey, frame), plain);
+  const mismatched = await c.deriveSessionAesKey(sPair.privateKey, rPair.publicKey, secret);
+  const badFrame = await c.encryptFramePayload(mismatched, plain);
+  await assert.rejects(() => c.decryptFramePayload(receiverKey, badFrame));
+  // Wiring: receiver reports secretKnown, sender agrees, server stores it.
+  const send = await readFile(new URL('../components/SendFlow.tsx', import.meta.url), 'utf8');
+  const receive = await readFile(new URL('../components/ReceiveFlow.tsx', import.meta.url), 'utf8');
+  const relayRoute = await readFile(new URL('../app/api/relay/route.ts', import.meta.url), 'utf8');
+  assert.ok(receive.includes('Boolean(sessionSecretRef.current)'));
+  assert.ok(receive.includes('secretKnown: Boolean(sessionSecretRef.current)'));
+  assert.ok(send.includes('agreedSessionSecret(sessionSecretRef.current || undefined, relay.receiverSecretKnown)'));
+  assert.ok(send.includes('agreedSessionSecret(sessionSecretRef.current || undefined, message.secretKnown)'));
+  assert.ok(relayRoute.includes('meta.receiverSecretKnown = body.receiverSecretKnown === true'));
+  assert.ok(receive.includes('Receiver backup attempt failed, will resume'));
+});

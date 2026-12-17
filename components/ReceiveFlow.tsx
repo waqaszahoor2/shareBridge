@@ -1142,12 +1142,20 @@ export default function ReceiveFlow() {
       const credentials = relayCredentials(session);
       await withRelayRetry(
         () =>
-          relayAccept(credentials, pubJwk, resumeOffsets, {
-            deviceId: identity?.deviceId,
-            deviceName: identity?.deviceName,
-            ecdsaPublicKey: identity?.ecdsaPublicKeyJwk,
-            signature
-          }),
+          relayAccept(
+            credentials,
+            pubJwk,
+            resumeOffsets,
+            {
+              deviceId: identity?.deviceId,
+              deviceName: identity?.deviceName,
+              ecdsaPublicKey: identity?.ecdsaPublicKeyJwk,
+              signature
+            },
+            // Code-only join has no link secret; sender must derive
+            // without it or every chunk fails decryption (796-737).
+            Boolean(sessionSecretRef.current)
+          ),
         {
           isCancelled: () => userCancelledRef.current,
           onRetry: () => setPeerStatus('Reconnecting...')
@@ -1166,6 +1174,9 @@ export default function ReceiveFlow() {
       await runRelayReceive(session, resumeNextSeq(relay.ackedSeq));
     } catch (cause) {
       if (userCancelledRef.current || stateRef.current === 'completed') return;
+      // Console-only diagnostic (simple UI text unchanged): a silent
+      // retry loop here hid the 796-737 decrypt failure for 5 minutes.
+      console.error('[ShareBridge] Receiver backup attempt failed, will resume:', cause);
       relayStartedRef.current = false;
       // Offline wait: restart the watcher and re-accept the same offer
       // (same key, resume from acknowledged sequence) until the cap.
@@ -1491,6 +1502,7 @@ export default function ReceiveFlow() {
         sendControl(controlChannel, {
           kind: 'ecdh-ack',
           publicKey: pubJwk,
+          secretKnown: Boolean(sessionSecretRef.current),
           deviceId: identity?.deviceId,
           deviceName: identity?.deviceName,
           ecdsaPublicKey: identity?.ecdsaPublicKeyJwk,

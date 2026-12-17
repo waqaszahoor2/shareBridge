@@ -55,6 +55,7 @@ import { streamFilesAsZip } from '@/lib/webrtc/zip';
 import { sendSelectedFiles, type ParallelStreamHandle } from '@/lib/webrtc/sender';
 import { TransferWorkerBridge } from '@/lib/webrtc/workerBridge';
 import {
+  agreedSessionSecret,
   deriveDiscoveryHash,
   deriveSessionAesKey,
   exportPrivateKeyJwk,
@@ -1221,10 +1222,12 @@ export default function SendFlow() {
 
     relayAcceptedRef.current = true;
     const remotePub = await importEcdhPublicKey(relay.receiverPublicKey);
+    // Code-only receivers do not hold the link secret; deriving with it
+    // here and without it there breaks every chunk (796-737). Agree first.
     const aesKey = await deriveSessionAesKey(
       relayEcdhPairRef.current.privateKey,
       remotePub,
-      sessionSecretRef.current || undefined
+      agreedSessionSecret(sessionSecretRef.current || undefined, relay.receiverSecretKnown)
     );
     await workerBridge.setKey(aesKey);
 
@@ -1438,6 +1441,7 @@ export default function SendFlow() {
         byteOffset?: number;
         resumeOffsets?: Record<string, number>;
         publicKey?: JsonWebKey;
+        secretKnown?: boolean;
         deviceId?: string;
         deviceName?: string;
         ecdsaPublicKey?: JsonWebKey;
@@ -1472,7 +1476,7 @@ export default function SendFlow() {
         const aesKey = await deriveSessionAesKey(
           ecdhPairRef.current.privateKey,
           remotePub,
-          sessionSecretRef.current || undefined
+          agreedSessionSecret(sessionSecretRef.current || undefined, message.secretKnown)
         );
         await workerBridgeRef.current?.setKey(aesKey);
         setPrepProgress(80);
