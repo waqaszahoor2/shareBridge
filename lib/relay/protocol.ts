@@ -23,13 +23,23 @@ import type { FileMeta } from '@/lib/types';
  * deleted immediately.
  */
 
-export const RELAY_WINDOW = 8;
+export const RELAY_WINDOW = 24;
 export const RELAY_MIN_CHUNK_BYTES = 16 * 1024;
-export const RELAY_MAX_CHUNK_BYTES = 256 * 1024;
-export const RELAY_INITIAL_CHUNK_BYTES = 64 * 1024;
+/**
+ * 512KB raw -> ~683KB base64 JSON item, safely under the ~1MB single-value
+ * ceiling of hosted Redis REST stores, and a 4-item batch body (~2.8MB)
+ * stays under the ~4.5MB serverless request/response limit.
+ */
+export const RELAY_MAX_CHUNK_BYTES = 512 * 1024;
+export const RELAY_INITIAL_CHUNK_BYTES = 128 * 1024;
+/** Items per put-batch request / get response. */
+export const RELAY_BATCH_ITEMS = 4;
+export const RELAY_GET_ITEMS = 4;
+/** Concurrent put-batch requests the sender keeps in flight. */
+export const RELAY_PUT_CONCURRENCY = 2;
 /** Base64 inflates by 4/3; frame header + GCM overhead is under 128 bytes. */
 export const RELAY_MAX_ITEM_BASE64_LENGTH = Math.ceil((RELAY_MAX_CHUNK_BYTES + 1024) / 3) * 4;
-export const RELAY_MAX_BODY_BYTES = 512 * 1024;
+export const RELAY_MAX_BODY_BYTES = 3_600_000;
 
 export type RelayEvent =
   | {
@@ -264,9 +274,46 @@ export function adaptRelayChunkSize(currentBytes: number, putDurationMs: number)
   let next = current;
   if (putDurationMs > 2_500) next = Math.floor(current / 2);
   else if (putDurationMs > 1_200) next = Math.floor(current * 0.75);
-  else if (putDurationMs < 400) next = Math.floor(current * 1.5);
-  else if (putDurationMs < 900) next = Math.floor(current * 1.25);
+  else if (putDurationMs < 250) next = current * 2;
+  else if (putDurationMs < 600) next = Math.floor(current * 1.5);
+  else if (putDurationMs < 1_000) next = Math.floor(current * 1.25);
   return Math.max(RELAY_MIN_CHUNK_BYTES, Math.min(RELAY_MAX_CHUNK_BYTES, next));
+}
+
+/**
+ * Size chunks from measured throughput so a batch takes ~1s at whatever
+ * speed the network actually gives: on a 2MB/s link chunks grow to the
+ * 512KB cap and the link, not request round trips, becomes the limit; on a
+ * 50KB/s link they shrink to the floor so pieces still complete, ack and
+ * resume quickly. Smoothed 50/50 against the current size to avoid flapping.
+ */
+export function adaptRelayChunkForThroughput(
+  currentBytes: number,
+  transferredBytes: number,
+  durationMs: number
+): number {
+  const current = Math.max(RELAY_MIN_CHUNK_BYTES, Math.min(RELAY_MAX_CHUNK_BYTES, currentBytes));
+  if (!Number.isFinite(durationMs) || durationMs <= 0 || transferredBytes <= 0) return current;
+  const bytesPerSecond = (transferredBytes / durationMs) * 1000;
+  const target = bytesPerSecond * 0.25; // ~0.25s of data per chunk, ~1s per 4-item batch
+  const next = Math.floor((current + target) / 2);
+  return Math.max(RELAY_MIN_CHUNK_BYTES, Math.min(RELAY_MAX_CHUNK_BYTES, next));
+}
+
+/** A contiguous batch may be put only if its last seq is inside the window. */
+export function relayBatchWithinWindow(
+  firstSeq: number,
+  itemCount: number,
+  ackedSeq: number
+): boolean {
+  return (
+    Number.isSafeInteger(firstSeq) &&
+    Number.isSafeInteger(itemCount) &&
+    itemCount > 0 &&
+    itemCount <= RELAY_BATCH_ITEMS &&
+    relaySeqWithinWindow(firstSeq, ackedSeq) &&
+    firstSeq + itemCount - 1 <= ackedSeq + RELAY_WINDOW
+  );
 }
 
 /** Sender may put `seq` only while it is inside the unacknowledged window. */

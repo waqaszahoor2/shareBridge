@@ -45,8 +45,10 @@ import {
   type RelayCredentials
 } from '@/lib/client/relay';
 import {
-  adaptRelayChunkSize,
+  adaptRelayChunkForThroughput,
+  RELAY_BATCH_ITEMS,
   RELAY_INITIAL_CHUNK_BYTES,
+  RELAY_PUT_CONCURRENCY,
   RELAY_WINDOW,
   type RelayEvent
 } from '@/lib/relay/protocol';
@@ -1289,40 +1291,100 @@ export default function SendFlow() {
       return result.relay;
     };
 
-    const putItem = async (item: { kind: 'chunk'; data: string } | { kind: 'event'; event: RelayEvent }) => {
-      const itemSeq = seq;
+    // Batched, parallel uploads: pieces are encrypted into a batch of
+    // RELAY_BATCH_ITEMS and up to RELAY_PUT_CONCURRENCY batches are in
+    // flight at once, so the network link (mobile data or Wi-Fi) is the
+    // limit instead of one HTTP round trip per small piece. Items are
+    // stored server-side by sequence number and retries re-send the same
+    // batch unchanged, so ordering, resume and offline-wait are preserved.
+    type QueuedRelayItem = {
+      seq: number;
+      item: { kind: 'chunk'; data: string } | { kind: 'event'; event: RelayEvent };
+      bytes: number;
+    };
+    let pendingBatch: QueuedRelayItem[] = [];
+    const inFlightBatches: Array<Promise<void>> = [];
+    let batchError: Error | null = null;
+
+    const sendBatch = async (batch: QueuedRelayItem[]) => {
+      const lastSeq = batch[batch.length - 1].seq;
+      const batchBytes = batch.reduce((sum, entry) => sum + entry.bytes, 0);
       for (;;) {
         if (isCancelled()) throw new Error('Transfer cancelled.');
-        while (itemSeq - ackedSeq > RELAY_WINDOW) {
-          await sleep(400);
+        while (lastSeq - ackedSeq > RELAY_WINDOW) {
+          await sleep(250);
           await refreshAcked();
+          if (isCancelled()) throw new Error('Transfer cancelled.');
         }
         const putStarted = performance.now();
         try {
           const result = await withRelayRetry(
-            () => relayRequest(credentials, 'put', { seq: itemSeq, item }, 60_000),
+            () =>
+              relayRequest(
+                credentials,
+                'put-batch',
+                { items: batch.map((entry) => ({ seq: entry.seq, item: entry.item })) },
+                120_000
+              ),
             {
               isCancelled,
               onRetry: () => setPeerStatus('Network interrupted — reconnecting...')
             }
           );
-          if (typeof result.ackedSeq === 'number') ackedSeq = Math.max(ackedSeq, result.ackedSeq);
-          if (item.kind === 'chunk') {
-            chunkSize = adaptRelayChunkSize(chunkSize, performance.now() - putStarted);
+          if (typeof result.ackedSeq === 'number') {
+            ackedSeq = Math.max(ackedSeq, result.ackedSeq);
+          }
+          if (batchBytes > 0) {
+            chunkSize = adaptRelayChunkForThroughput(
+              chunkSize,
+              batchBytes,
+              performance.now() - putStarted
+            );
+            relaySent += batchBytes;
+            reportRelayProgress();
             setPeerStatus('Connected — sending...');
           }
-          break;
+          return;
         } catch (err) {
           if (err instanceof RelayRequestError && err.code === 'RELAY_WINDOW') {
             if (err.relay) ackedSeq = Math.max(ackedSeq, err.relay.ackedSeq);
-            await sleep(400);
+            await sleep(250);
             await refreshAcked();
             continue;
           }
           throw err;
         }
       }
+    };
+
+    const flushBatch = async (force = false) => {
+      if (!pendingBatch.length) return;
+      if (!force && pendingBatch.length < RELAY_BATCH_ITEMS) return;
+      const batch = pendingBatch;
+      pendingBatch = [];
+      const promise = sendBatch(batch).catch((err: unknown) => {
+        if (!batchError) batchError = err instanceof Error ? err : new Error(String(err));
+      });
+      inFlightBatches.push(promise);
+      if (inFlightBatches.length >= RELAY_PUT_CONCURRENCY) {
+        await inFlightBatches.shift();
+        if (batchError) throw batchError;
+      }
+    };
+
+    const putItem = async (
+      item: { kind: 'chunk'; data: string } | { kind: 'event'; event: RelayEvent },
+      bytes = 0
+    ) => {
+      pendingBatch.push({ seq, item, bytes });
       seq += 1;
+      await flushBatch();
+    };
+
+    const finishRelayQueue = async () => {
+      await flushBatch(true);
+      await Promise.all(inFlightBatches.splice(0));
+      if (batchError) throw batchError;
     };
 
     for (let fileIndex = 0; fileIndex < filesToSend.length; fileIndex += 1) {
@@ -1361,10 +1423,11 @@ export default function SendFlow() {
               chunkSeq: zipSeq++,
               compress: false
             });
-            await putItem({ kind: 'chunk', data: arrayBufferToBase64(packed.frame) });
+            await putItem(
+              { kind: 'chunk', data: arrayBufferToBase64(packed.frame) },
+              chunk.byteLength
+            );
             zipOffset += chunk.byteLength;
-            relaySent = zipOffset;
-            reportRelayProgress();
           }
         });
       } else {
@@ -1383,10 +1446,11 @@ export default function SendFlow() {
             chunkSeq: chunkSeq++,
             compress: compressible
           });
-          await putItem({ kind: 'chunk', data: arrayBufferToBase64(packed.frame) });
-          relaySent += end - offset;
+          await putItem(
+            { kind: 'chunk', data: arrayBufferToBase64(packed.frame) },
+            end - offset
+          );
           offset = end;
-          reportRelayProgress();
         }
       }
 
@@ -1401,6 +1465,7 @@ export default function SendFlow() {
     }
 
     await putItem({ kind: 'event', event: { kind: 'all-complete' } });
+    await finishRelayQueue();
     const finalSeq = seq - 1;
     setPeerStatus('Almost done...');
     // Wait for the receiver to confirm verified receipt. 100% sent is not

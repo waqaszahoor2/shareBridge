@@ -1,16 +1,17 @@
 import type { PeerRole } from '@/lib/types';
 import {
-  enforceRateLimit,
+  getClientIp,
   isSameOrigin,
   noStoreJson,
   normalizeSessionKey,
   ACTIVE_SESSION_TTL_SECONDS
 } from '@/lib/server/security';
-import { delMany, get, getMany, hasRedis, put } from '@/lib/server/store';
-import { authenticateSignal } from '@/lib/server/signalAuth';
+import { hasRedis, pipeline, put } from '@/lib/server/store';
+import { authenticateSignalWithRecords } from '@/lib/server/signalAuth';
 import {
   extendSessionTtl,
   purgeRelay,
+  receiverKey,
   relayItemKey,
   relayMetaKey,
   sessionKey
@@ -18,7 +19,10 @@ import {
 import {
   isValidEcdhPublicKeyJwk,
   isValidRelayChunkData,
+  RELAY_BATCH_ITEMS,
+  RELAY_GET_ITEMS,
   RELAY_MAX_BODY_BYTES,
+  relayBatchWithinWindow,
   relaySeqWithinWindow,
   sanitizeRelayIdentity,
   validateFileManifest,
@@ -32,7 +36,7 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
-type RelayAction = 'offer' | 'state' | 'accept' | 'put' | 'get' | 'ack' | 'cancel';
+type RelayAction = 'offer' | 'state' | 'accept' | 'put' | 'put-batch' | 'get' | 'ack' | 'cancel';
 
 type RelayBody = {
   action?: RelayAction;
@@ -50,6 +54,7 @@ type RelayBody = {
   ackedSeq?: unknown;
   complete?: unknown;
   item?: unknown;
+  items?: unknown;
 };
 
 type StoredSession = {
@@ -74,9 +79,8 @@ function publicState(meta: RelayState | null) {
   };
 }
 
-async function loadMeta(code: string): Promise<RelayState | null> {
-  const raw = await get(relayMetaKey(code));
-  if (!raw) return null;
+function parseMeta(raw: unknown): RelayState | null {
+  if (typeof raw !== 'string' || !raw) return null;
   try {
     const meta = JSON.parse(raw) as RelayState;
     if (!meta || typeof meta !== 'object' || !Array.isArray(meta.manifest)) return null;
@@ -84,6 +88,20 @@ async function loadMeta(code: string): Promise<RelayState | null> {
   } catch {
     return null;
   }
+}
+
+function parseRelayItem(rawItem: unknown, seq: number, manifest: RelayState['manifest']): RelayItem | null {
+  const raw = rawItem as { kind?: unknown; data?: unknown; event?: unknown } | null;
+  if (raw?.kind === 'chunk') {
+    if (!isValidRelayChunkData(raw.data)) return null;
+    return { seq, kind: 'chunk', data: raw.data };
+  }
+  if (raw?.kind === 'event') {
+    const event = validateRelayEvent(raw.event, manifest);
+    if (!event) return null;
+    return { seq, kind: 'event', event };
+  }
+  return null;
 }
 
 async function saveMeta(code: string, meta: RelayState): Promise<void> {
@@ -107,10 +125,6 @@ export async function POST(request: Request) {
         { status: 503 }
       );
     }
-    if (!(await enforceRateLimit(request, 'relay', 1800))) {
-      return noStoreJson({ success: false, error: 'Relay rate limit exceeded.' }, { status: 429 });
-    }
-
     const raw = await request.text();
     if (raw.length > RELAY_MAX_BODY_BYTES) {
       return noStoreJson({ success: false, error: 'Relay item is too large.' }, { status: 413 });
@@ -129,14 +143,35 @@ export async function POST(request: Request) {
     if (!code || !role || !token || !action) {
       return noStoreJson({ success: false, error: 'Invalid relay credentials.' }, { status: 400 });
     }
-    if (!(await authenticateSignal(code, role, token))) {
+    // One pipelined Redis round trip for rate limit + auth records + relay
+    // meta. This used to be ~5 sequential REST calls before any work, which
+    // capped transfer speed far below the network's actual bandwidth.
+    const rateKey = `pb:rate:relay:${getClientIp(request)}:${Math.floor(Date.now() / 60_000)}`;
+    const [rateCount, , rawSessionValue, rawClaimValue, rawMetaValue] = await pipeline([
+      ['INCR', rateKey],
+      ['EXPIRE', rateKey, 90],
+      ['GET', sessionKey(code)],
+      ['GET', receiverKey(code)],
+      ['GET', relayMetaKey(code)]
+    ]);
+    if (Number(rateCount) > 1800) {
+      return noStoreJson({ success: false, error: 'Relay rate limit exceeded.' }, { status: 429 });
+    }
+    const rawSession = typeof rawSessionValue === 'string' ? rawSessionValue : null;
+    if (
+      !authenticateSignalWithRecords(
+        role,
+        token,
+        rawSession,
+        typeof rawClaimValue === 'string' ? rawClaimValue : null
+      )
+    ) {
       return noStoreJson(
         { success: false, error: 'Transfer code not found', code: 'SESSION_NOT_FOUND' },
         { status: 401 }
       );
     }
-
-    const rawSession = await get(sessionKey(code));
+    const prefetchedMeta = parseMeta(rawMetaValue);
     if (!rawSession) {
       return noStoreJson(
         { success: false, error: 'Transfer code not found', code: 'SESSION_NOT_FOUND' },
@@ -151,7 +186,7 @@ export async function POST(request: Request) {
     }
 
     if (action === 'state') {
-      const meta = await loadMeta(code);
+      const meta = prefetchedMeta;
       // Polling doubles as heartbeat: while either device waits (including
       // waiting for the other to come back online) the session must not
       // expire under it. Throttled by meta staleness.
@@ -180,7 +215,7 @@ export async function POST(request: Request) {
         return noStoreJson({ success: false, error: 'Invalid file manifest.' }, { status: 400 });
       }
 
-      const existing = await loadMeta(code);
+      const existing = prefetchedMeta;
       if (existing) {
         const sameKey =
           existing.senderPublicKey.x === body.senderPublicKey.x &&
@@ -222,7 +257,7 @@ export async function POST(request: Request) {
       return noStoreJson({ success: true, relay: publicState(meta) });
     }
 
-    const meta = await loadMeta(code);
+    const meta = prefetchedMeta;
     if (!meta) {
       return noStoreJson(
         { success: false, error: 'Relay has not been offered.', code: 'RELAY_NOT_OFFERED' },
@@ -291,7 +326,7 @@ export async function POST(request: Request) {
       return noStoreJson({ success: true, relay: publicState(meta) });
     }
 
-    if (action === 'put') {
+    if (action === 'put' || action === 'put-batch') {
       if (role !== 'sender') {
         return noStoreJson({ success: false, error: 'Only the sender can send relay items.' }, { status: 403 });
       }
@@ -301,8 +336,23 @@ export async function POST(request: Request) {
           { status: 409 }
         );
       }
-      const seq = typeof body.seq === 'number' ? body.seq : NaN;
-      if (!relaySeqWithinWindow(seq, meta.ackedSeq)) {
+      // Normalise single put and put-batch into one contiguous item list.
+      // Items are stored by seq, so batches landing out of order (parallel
+      // uploads) are safe: the receiver stops at the first gap. Meta is
+      // deliberately NOT rewritten per put (it made parallel batches race
+      // on maxSeq and cost a round trip); the receiver maintains
+      // ackedSeq/maxSeq when it acknowledges.
+      const rawEntries: Array<{ seq?: unknown; item?: unknown }> =
+        action === 'put-batch'
+          ? Array.isArray(body.items)
+            ? (body.items as Array<{ seq?: unknown; item?: unknown }>)
+            : []
+          : [{ seq: body.seq, item: body.item }];
+      if (!rawEntries.length || rawEntries.length > RELAY_BATCH_ITEMS) {
+        return noStoreJson({ success: false, error: 'Invalid relay batch.' }, { status: 400 });
+      }
+      const firstSeq = typeof rawEntries[0].seq === 'number' ? rawEntries[0].seq : NaN;
+      if (!relayBatchWithinWindow(firstSeq, rawEntries.length, meta.ackedSeq)) {
         return noStoreJson(
           {
             success: false,
@@ -313,29 +363,37 @@ export async function POST(request: Request) {
           { status: 409 }
         );
       }
-      const rawItem = body.item as { kind?: unknown; data?: unknown; event?: unknown } | null;
-      let item: RelayItem;
-      if (rawItem?.kind === 'chunk') {
-        if (!isValidRelayChunkData(rawItem.data)) {
-          return noStoreJson({ success: false, error: 'Invalid relay chunk data.' }, { status: 400 });
+      const items: RelayItem[] = [];
+      for (let index = 0; index < rawEntries.length; index += 1) {
+        const seq = firstSeq + index;
+        if (rawEntries[index].seq !== seq) {
+          return noStoreJson({ success: false, error: 'Relay batch sequences must be contiguous.' }, { status: 400 });
         }
-        item = { seq, kind: 'chunk', data: rawItem.data };
-      } else if (rawItem?.kind === 'event') {
-        const event = validateRelayEvent(rawItem.event, meta.manifest);
-        if (!event) {
-          return noStoreJson({ success: false, error: 'Invalid relay event.' }, { status: 400 });
+        const item = parseRelayItem(rawEntries[index].item, seq, meta.manifest);
+        if (!item) {
+          return noStoreJson({ success: false, error: 'Invalid relay item.' }, { status: 400 });
         }
-        item = { seq, kind: 'event', event };
-      } else {
-        return noStoreJson({ success: false, error: 'Invalid relay item.' }, { status: 400 });
+        items.push(item);
       }
-
-      await put(relayItemKey(code, seq), JSON.stringify(item), ACTIVE_SESSION_TTL_SECONDS);
-      if (seq > meta.maxSeq) meta.maxSeq = seq;
       const stale = Date.now() - meta.updatedAt > 60_000;
-      await saveMeta(code, meta);
+      const commands: Array<Array<string | number>> = items.map((item) => [
+        'SET',
+        relayItemKey(code, item.seq),
+        JSON.stringify(item),
+        'EX',
+        ACTIVE_SESSION_TTL_SECONDS
+      ]);
+      if (stale) {
+        meta.updatedAt = Date.now();
+        commands.push(['SET', relayMetaKey(code), JSON.stringify(meta), 'EX', ACTIVE_SESSION_TTL_SECONDS]);
+      }
+      await pipeline(commands);
       if (stale) await extendSessionTtl(code, session);
-      return noStoreJson({ success: true, ackedSeq: meta.ackedSeq, maxSeq: meta.maxSeq });
+      return noStoreJson({
+        success: true,
+        ackedSeq: meta.ackedSeq,
+        maxSeq: Math.max(meta.maxSeq, firstSeq + items.length - 1)
+      });
     }
 
     if (action === 'get') {
@@ -346,18 +404,51 @@ export async function POST(request: Request) {
         typeof body.afterSeq === 'number' && Number.isSafeInteger(body.afterSeq)
           ? body.afterSeq
           : -1;
+      // Piggybacked acknowledgement: the receiver confirms written pieces
+      // on its next get instead of a separate ack request per batch.
+      // Acked seqs are always <= afterSeq, so deleting them cannot touch
+      // the items this same request is about to read.
+      const piggybackAck =
+        typeof body.ackedSeq === 'number' && Number.isSafeInteger(body.ackedSeq)
+          ? Math.min(body.ackedSeq, afterSeq)
+          : -1;
+      const commands: Array<Array<string | number>> = [];
+      let metaDirty = false;
+      if (piggybackAck > meta.ackedSeq) {
+        const keys: string[] = [];
+        for (let seq = meta.ackedSeq + 1; seq <= piggybackAck; seq += 1) {
+          keys.push(relayItemKey(code, seq));
+        }
+        commands.push(['DEL', ...keys]);
+        meta.ackedSeq = piggybackAck;
+        metaDirty = true;
+      }
+      if (afterSeq > meta.maxSeq) {
+        meta.maxSeq = afterSeq;
+        metaDirty = true;
+      }
+      if (body.complete === true && meta.status !== 'complete') {
+        meta.status = 'complete';
+        metaDirty = true;
+      }
+      const stale = Date.now() - meta.updatedAt > 60_000;
+      if (metaDirty || stale) {
+        meta.updatedAt = Date.now();
+        commands.push(['SET', relayMetaKey(code), JSON.stringify(meta), 'EX', ACTIVE_SESSION_TTL_SECONDS]);
+      }
+      // Probe the next seqs directly instead of trusting meta.maxSeq, which
+      // parallel puts no longer maintain; a missing key is simply a gap.
       const wanted: number[] = [];
-      for (let seq = afterSeq + 1; seq <= Math.min(meta.maxSeq, afterSeq + 4); seq += 1) {
+      for (let seq = afterSeq + 1; seq <= afterSeq + RELAY_GET_ITEMS; seq += 1) {
         wanted.push(seq);
       }
-      if (Date.now() - meta.updatedAt > 60_000) {
-        await saveMeta(code, meta);
-        await extendSessionTtl(code, session);
-      }
-      const values = await getMany(wanted.map((seq) => relayItemKey(code, seq)));
+      commands.push(['MGET', ...wanted.map((seq) => relayItemKey(code, seq))]);
+      const results = await pipeline(commands);
+      if (stale) await extendSessionTtl(code, session);
+      const values = results[results.length - 1] as Array<string | null>;
       const items: RelayItem[] = [];
       for (let index = 0; index < wanted.length; index += 1) {
-        const value = values[index];
+        const value = Array.isArray(values) ? values[index] : null;
         if (!value) break; // gap: sender has not stored this seq yet
         try {
           const item = JSON.parse(value) as RelayItem;
@@ -378,20 +469,30 @@ export async function POST(request: Request) {
         typeof body.ackedSeq === 'number' && Number.isSafeInteger(body.ackedSeq)
           ? body.ackedSeq
           : NaN;
-      if (!Number.isSafeInteger(ackedSeq) || ackedSeq < -1 || ackedSeq > meta.maxSeq) {
+      // maxSeq in meta can lag parallel puts, so bound by the ack window
+      // ahead of the previous ack instead of by maxSeq.
+      if (
+        !Number.isSafeInteger(ackedSeq) ||
+        ackedSeq < -1 ||
+        ackedSeq > meta.ackedSeq + RELAY_BATCH_ITEMS * 8
+      ) {
         return noStoreJson({ success: false, error: 'Invalid acknowledgement.' }, { status: 400 });
       }
+      const commands: Array<Array<string | number>> = [];
       if (ackedSeq > meta.ackedSeq) {
         const keys: string[] = [];
         for (let seq = meta.ackedSeq + 1; seq <= ackedSeq; seq += 1) {
           keys.push(relayItemKey(code, seq));
         }
-        await delMany(keys);
+        commands.push(['DEL', ...keys]);
         meta.ackedSeq = ackedSeq;
       }
+      if (ackedSeq > meta.maxSeq) meta.maxSeq = ackedSeq;
       if (body.complete === true) meta.status = 'complete';
       const stale = Date.now() - meta.updatedAt > 60_000;
-      await saveMeta(code, meta);
+      meta.updatedAt = Date.now();
+      commands.push(['SET', relayMetaKey(code), JSON.stringify(meta), 'EX', ACTIVE_SESSION_TTL_SECONDS]);
+      await pipeline(commands);
       if (stale) await extendSessionTtl(code, session);
       return noStoreJson({ success: true, ackedSeq: meta.ackedSeq, status: meta.status });
     }

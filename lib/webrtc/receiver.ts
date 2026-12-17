@@ -24,5 +24,7 @@ export function triggerFileDownload(blob: Blob, name: string) {
   document.body.appendChild(anchor);
   anchor.click();
   setTimeout(() => anchor.remove(), 1_000);
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  // Keep the object URL alive long enough for large downloads to finish
+  // reading the blob; revoking early can fail the save on slow devices.
+  setTimeout(() => URL.revokeObjectURL(url), 600_000);
 }

@@ -290,3 +290,72 @@ export async function delMany(keys: string[]): Promise<void> {
     localLists.delete(key);
   }
 }
+
+function localCommand(args: Array<string | number>): unknown {
+  const [op, ...rest] = args.map(String);
+  switch (op.toUpperCase()) {
+    case 'PING':
+      return 'PONG';
+    case 'SET': {
+      const nx = rest.includes('NX');
+      const exIndex = rest.indexOf('EX');
+      const ttl = exIndex >= 0 ? Number(rest[exIndex + 1]) : 3600;
+      cleanLocalKey(rest[0]);
+      if (nx && localKv.has(rest[0])) return null;
+      localKv.set(rest[0], { value: rest[1], expiresAt: now() + ttl * 1000 });
+      return 'OK';
+    }
+    case 'GET':
+      cleanLocalKey(rest[0]);
+      return localKv.get(rest[0])?.value ?? null;
+    case 'MGET':
+      return rest.map((key) => {
+        cleanLocalKey(key);
+        return localKv.get(key)?.value ?? null;
+      });
+    case 'DEL': {
+      let removed = 0;
+      for (const key of rest) {
+        if (localKv.delete(key)) removed += 1;
+        localLists.delete(key);
+      }
+      return removed;
+    }
+    case 'EXPIRE': {
+      cleanLocalKey(rest[0]);
+      const item = localKv.get(rest[0]);
+      if (item) item.expiresAt = now() + Number(rest[1]) * 1000;
+      const list = localLists.get(rest[0]);
+      if (list) list.expiresAt = now() + Number(rest[1]) * 1000;
+      return item || list ? 1 : 0;
+    }
+    case 'INCR': {
+      cleanLocalKey(rest[0]);
+      const value = Number(localKv.get(rest[0])?.value ?? '0') + 1;
+      localKv.set(rest[0], {
+        value: String(value),
+        expiresAt: localKv.get(rest[0])?.expiresAt ?? now() + 90_000
+      });
+      return value;
+    }
+    default:
+      throw new Error(`Unsupported local store command: ${op}`);
+  }
+}
+
+/**
+ * Run several commands in ONE Redis REST round trip. The relay hot path
+ * previously made ~6 sequential REST calls per request (rate limit, auth,
+ * session, meta, item, meta again), which capped throughput far below the
+ * network speed; pipelining is what lets the link become the limit.
+ */
+export async function pipeline(
+  commands: Array<Array<string | number>>
+): Promise<unknown[]> {
+  if (!commands.length) return [];
+  if (hasRedis()) {
+    const res = await safeRedisPipeline(commands);
+    if (res.ok && res.results) return res.results;
+  }
+  return commands.map((command) => localCommand(command));
+}

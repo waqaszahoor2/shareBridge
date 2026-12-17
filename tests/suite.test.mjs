@@ -1231,3 +1231,75 @@ test('receiver progress: percentage, speed window, decay, formatting, wiring', a
   assert.ok(card.includes('{formatSpeed(speed)}'));
   assert.ok(card.includes('Time remaining'));
 });
+
+// Test 55: Relay throughput — batched parallel puts, piggybacked acks,
+// throughput-sized chunks; receiver auto-download queue.
+test('relay speed: batch window, throughput chunk sizing, auto-download queue', async () => {
+  const relay = await import('../lib/relay/protocol.ts');
+  // A 4-item batch of max chunks fits request/response and Redis value limits.
+  assert.ok(relay.RELAY_BATCH_ITEMS * relay.RELAY_MAX_ITEM_BASE64_LENGTH < relay.RELAY_MAX_BODY_BYTES);
+  assert.ok(relay.RELAY_MAX_ITEM_BASE64_LENGTH < 1024 * 1024);
+  assert.equal(relay.relayBatchWithinWindow(0, relay.RELAY_BATCH_ITEMS, -1), true);
+  assert.equal(relay.relayBatchWithinWindow(relay.RELAY_WINDOW - 1, 4, -1), false);
+  assert.equal(relay.relayBatchWithinWindow(0, relay.RELAY_BATCH_ITEMS + 1, -1), false);
+  assert.equal(relay.relayBatchWithinWindow(5, 4, 5), false);
+  // 2MB/s link: chunks grow to the cap so bandwidth, not round trips, limits.
+  let chunk = relay.RELAY_INITIAL_CHUNK_BYTES;
+  for (let i = 0; i < 6; i += 1) {
+    chunk = relay.adaptRelayChunkForThroughput(chunk, 4 * chunk, (4 * chunk) / 2000);
+  }
+  assert.ok(chunk > 450 * 1024, `chunk ${chunk}`);
+  // 50KB/s link: chunks shrink to the floor so pieces ack/resume quickly.
+  chunk = relay.RELAY_MAX_CHUNK_BYTES;
+  for (let i = 0; i < 8; i += 1) {
+    chunk = relay.adaptRelayChunkForThroughput(chunk, 4 * chunk, (4 * chunk) / 50);
+  }
+  assert.equal(chunk, relay.RELAY_MIN_CHUNK_BYTES);
+  assert.equal(relay.adaptRelayChunkForThroughput(128 * 1024, 0, 100), 128 * 1024);
+
+  // Wiring: sender batches in parallel, receiver prefetches + piggybacks
+  // acks, server pipelines Redis and accepts put-batch.
+  const send = await readFile(new URL('../components/SendFlow.tsx', import.meta.url), 'utf8');
+  const receive = await readFile(new URL('../components/ReceiveFlow.tsx', import.meta.url), 'utf8');
+  const route = await readFile(new URL('../app/api/relay/route.ts', import.meta.url), 'utf8');
+  assert.ok(send.includes("'put-batch'"));
+  assert.ok(send.includes('RELAY_PUT_CONCURRENCY'));
+  assert.ok(send.includes('adaptRelayChunkForThroughput'));
+  assert.ok(receive.includes('prefetched = fetchBatch(contiguousEnd, writtenSeq)'));
+  assert.ok(receive.includes("{ afterSeq, ackedSeq: ackSeq }"));
+  assert.ok(route.includes("action === 'put-batch'"));
+  assert.ok(route.includes('authenticateSignalWithRecords'));
+  assert.ok(route.includes('await pipeline(commands)'));
+
+  // Auto-download: sequential, deduped per file, failure un-marks for retry,
+  // reset allows the next transfer; manual button remains as fallback.
+  const { AutoDownloadQueue } = await import('../lib/client/autoDownload.ts');
+  const triggered = [];
+  const queue = new AutoDownloadQueue(
+    (blob, name) => triggered.push(name),
+    1,
+    async () => undefined
+  );
+  const blob = new Blob(['x']);
+  const results = await Promise.all([
+    queue.enqueue('a', blob, 'a.txt'),
+    queue.enqueue('b', blob, 'b.txt'),
+    queue.enqueue('a', blob, 'a.txt')
+  ]);
+  assert.deepEqual(results, [true, true, false]);
+  assert.deepEqual(triggered, ['a.txt', 'b.txt']);
+  assert.equal(await queue.enqueue('a', blob, 'a.txt'), false);
+  queue.reset();
+  assert.equal(await queue.enqueue('a', blob, 'a.txt'), true);
+  const failing = new AutoDownloadQueue(
+    () => { throw new Error('blocked'); },
+    1,
+    async () => undefined
+  );
+  await assert.rejects(failing.enqueue('c', blob, 'c.txt'));
+  assert.equal(failing.hasDownloaded('c'), false);
+  assert.ok(receive.includes('autoDownloadQueueRef.current'));
+  assert.ok(receive.includes("'Downloading to your device...'"));
+  assert.ok(receive.includes("'Saved to your device.'"));
+  assert.ok(receive.includes('onClick={() => triggerFileDownload(file.blob, file.name)}'));
+});

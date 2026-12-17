@@ -12,6 +12,11 @@ import { createHash } from 'node:crypto';
 const cryptoMod = await import('../../lib/crypto/sessionCrypto.ts');
 const frameMod = await import('../../lib/webrtc/frameCodec.ts');
 const MODE = process.env.MODE || 'code'; // 'code' = receiver typed 6-digit code (796-737), 'link' = secret link
+const PATTERN = process.env.PATTERN || 'new'; // 'new' = batched parallel + piggyback ack, 'old' = sequential single put/get/ack
+const SIZE_KB = Number(process.env.SIZE_KB || 0);
+const MOCK_LATENCY_MS = Number(process.env.MOCK_LATENCY_MS || 0);
+let redisHttpCalls = 0;
+let relayHttpCalls = 0;
 const { agreedSessionSecret, generateSessionSecret, deriveDiscoveryHash, generatePersistableEcdhKeyPair, exportPublicKeyJwk,
   importEcdhPublicKey, deriveSessionAesKey, encryptFramePayload, decryptFramePayload, sha256Bytes, sha256Hex } = cryptoMod;
 const { packChunkFrame, unpackChunkFrame, gzipBytes, gunzipBytes, isChunkFrame } = frameMod;
@@ -38,7 +43,9 @@ function cmd(args) {
   }
 }
 const mock = https.createServer({ key: readFileSync(`${dir}/k.pem`), cert: readFileSync(`${dir}/c.pem`) }, (req, res) => {
-  let body = ''; req.on('data', c => body += c); req.on('end', () => {
+  redisHttpCalls += 1;
+  let body = ''; req.on('data', c => body += c); req.on('end', async () => {
+    if (MOCK_LATENCY_MS) await new Promise(r => setTimeout(r, MOCK_LATENCY_MS));
     try {
       const parsed = JSON.parse(body);
       const out = req.url.endsWith('/pipeline')
@@ -69,13 +76,19 @@ for (let i = 0; i < 60; i++) {
 async function post(path, body, tag) {
   const r = await fetch(BASE + path, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: BASE }, body: JSON.stringify(body) });
   const data = await r.json().catch(() => ({}));
-  console.log(`[${tag}] POST ${path} action=${body.action || '-'} -> ${r.status}`, JSON.stringify(data).slice(0, 260));
+  if (path === '/api/relay') relayHttpCalls += 1;
+  if (!SIZE_KB) console.log(`[${tag}] POST ${path} action=${body.action || '-'} -> ${r.status}`, JSON.stringify(data).slice(0, 260));
+  else if (r.status >= 400) console.log(`[${tag}] POST ${path} action=${body.action || '-'} -> ${r.status}`, JSON.stringify(data).slice(0, 260));
   return { status: r.status, data };
 }
 
 // ---- sender create ----
-const payload = Buffer.from('ShareBridge live test\nSender to receiver across separate browser tabs.\nCode check 2026-12-17\n');
-const meta = { id: 'file-1', name: 'sharebridge-test.txt', size: payload.length, rawFileSize: payload.length, isCompressed: true, type: 'text/plain', extension: 'txt' };
+const payload = SIZE_KB
+  ? Buffer.from(Array.from({ length: SIZE_KB * 1024 }, (_, i) => (i * 31 + (i >> 8)) & 0xff))
+  : Buffer.from('ShareBridge live test\nSender to receiver across separate browser tabs.\nCode check 2026-12-17\n');
+const meta = SIZE_KB
+  ? { id: 'file-1', name: 'sharebridge-bench.bin', size: payload.length, rawFileSize: payload.length, isCompressed: false, type: 'application/octet-stream', extension: 'bin' }
+  : { id: 'file-1', name: 'sharebridge-test.txt', size: payload.length, rawFileSize: payload.length, isCompressed: true, type: 'text/plain', extension: 'txt' };
 const secret = generateSessionSecret();
 const discoveryHash = await deriveDiscoveryHash(secret);
 const created = (await post('/api/session/create', { files: [meta], discoveryHash }, 'S')).data;
@@ -109,46 +122,85 @@ const sState = (await post('/api/relay', { action: 'state', code: sessionKey, ro
 console.log('sender sees receiverSecretKnown =', sState.relay.receiverSecretKnown);
 const senderAes = await deriveSessionAesKey(senderPair.privateKey, await importEcdhPublicKey(sState.relay.receiverPublicKey), agreedSessionSecret(secret, sState.relay.receiverSecretKnown));
 
-// pack like worker packBuffer compress=true (.txt compressible, >=64B)
-async function pack(raw, offset) {
+// pack like worker packBuffer
+async function pack(raw, offset, chunkSeq) {
   const sha = await sha256Bytes(raw);
   let p = raw, isCompressed = false;
-  if (raw.byteLength >= 64) { const gz = await gzipBytes(raw); if (gz.byteLength < raw.byteLength) { p = gz; isCompressed = true; } }
-  console.log('pack: raw', raw.byteLength, 'compressed?', isCompressed, 'payload', p.byteLength);
-  p = await encryptFramePayload(senderAes, p, 0, 0);
+  if (!SIZE_KB && raw.byteLength >= 64) { const gz = await gzipBytes(raw); if (gz.byteLength < raw.byteLength) { p = gz; isCompressed = true; } }
+  p = await encryptFramePayload(senderAes, p, 0, chunkSeq);
   return packChunkFrame({ isCompressed, isEncrypted: true, streamId: 0, fileIndex: 0, rawOffset: offset, rawLength: raw.byteLength, sha256: sha, payload: p });
 }
-const frame = await pack(new Uint8Array(payload), 0);
-const items = [
-  { kind: 'event', event: { kind: 'file-start', file: meta, rawFileSize: meta.rawFileSize, isCompressed: true, startOffset: 0 } },
-  { kind: 'chunk', data: Buffer.from(frame).toString('base64') },
-  { kind: 'event', event: { kind: 'file-end', fileId: meta.id, finalBytes: meta.rawFileSize, sha256: await sha256Hex(new Uint8Array(payload)) } },
-  { kind: 'event', event: { kind: 'all-complete' } }
-];
-for (let seq = 0; seq < items.length; seq++) {
-  await post('/api/relay', { action: 'put', code: sessionKey, role: 'sender', token: senderToken, seq, item: items[seq] }, 'S');
+const chunkBytes = PATTERN === 'new' ? 512 * 1024 : 64 * 1024;
+const items = [{ kind: 'event', event: { kind: 'file-start', file: meta, rawFileSize: meta.rawFileSize, isCompressed: meta.isCompressed, startOffset: 0 } }];
+for (let offset = 0, chunkSeq = 0; offset < payload.length; offset += chunkBytes, chunkSeq += 1) {
+  const slice = new Uint8Array(payload.subarray(offset, Math.min(offset + chunkBytes, payload.length)));
+  items.push({ kind: 'chunk', data: Buffer.from(await pack(slice, offset, chunkSeq)).toString('base64') });
 }
+items.push({ kind: 'event', event: { kind: 'file-end', fileId: meta.id, finalBytes: meta.rawFileSize, sha256: await sha256Hex(new Uint8Array(payload)) } });
+items.push({ kind: 'event', event: { kind: 'all-complete' } });
 
-// ---- receiver get loop (mirror runRelayReceive + enqueueBinary unpack) ----
-let nextSeq = (relay.ackedSeq ?? -1) + 1;
-const got = await post('/api/relay', { action: 'get', code: sessionKey, role: 'receiver', token: receiverToken, afterSeq: nextSeq - 1 }, 'R');
-let received = null;
-for (const entry of got.data.items || []) {
-  console.log('R item seq', entry.seq, entry.kind, entry.event?.kind || '');
-  if (entry.kind === 'chunk') {
-    const buf = Buffer.from(entry.data, 'base64');
-    console.log(' chunk bytes', buf.length, 'isChunkFrame', isChunkFrame(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)));
-    const { header, payload: p } = unpackChunkFrame(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
-    console.log(' header', { ...header, sha256: Buffer.from(header.sha256).toString('hex') });
-    let working = p;
-    if (header.isEncrypted) working = await decryptFramePayload(receiverAes, working);
-    if (header.isCompressed) working = await gunzipBytes(working);
-    received = Buffer.from(working);
-    console.log(' decrypted bytes', received.length, 'sha', createHash('sha256').update(received).digest('hex'));
+const transferStarted = Date.now();
+async function senderLoop() {
+  if (PATTERN === 'old') {
+    for (let seq = 0; seq < items.length; seq++) {
+      const r = await post('/api/relay', { action: 'put', code: sessionKey, role: 'sender', token: senderToken, seq, item: items[seq] }, 'S');
+      if (r.status === 409) { seq -= 1; await new Promise(r2 => setTimeout(r2, 100)); }
+    }
+    return;
   }
-  nextSeq = entry.seq + 1;
+  const batches = [];
+  for (let seq = 0; seq < items.length; seq += 4) {
+    batches.push(items.slice(seq, seq + 4).map((item, i) => ({ seq: seq + i, item })));
+  }
+  let index = 0;
+  async function worker() {
+    while (index < batches.length) {
+      const batch = batches[index++];
+      for (;;) {
+        const r = await post('/api/relay', { action: 'put-batch', code: sessionKey, role: 'sender', token: senderToken, items: batch }, 'S');
+        if (r.status !== 409) break;
+        await new Promise(r2 => setTimeout(r2, 100));
+      }
+    }
+  }
+  await Promise.all([worker(), worker()]);
 }
-await post('/api/relay', { action: 'ack', code: sessionKey, role: 'receiver', token: receiverToken, ackedSeq: nextSeq - 1, complete: true }, 'R');
-console.log('RESULT byte-identical?', received?.equals(payload), 'expected sha', createHash('sha256').update(payload).digest('hex'));
+async function receiverLoop() {
+  let nextSeq = (relay.ackedSeq ?? -1) + 1;
+  let writtenSeq = nextSeq - 1;
+  const received = Buffer.alloc(payload.length);
+  let receivedBytes = 0;
+  for (;;) {
+    const body = PATTERN === 'new'
+      ? { action: 'get', code: sessionKey, role: 'receiver', token: receiverToken, afterSeq: nextSeq - 1, ackedSeq: writtenSeq }
+      : { action: 'get', code: sessionKey, role: 'receiver', token: receiverToken, afterSeq: nextSeq - 1 };
+    const got = await post('/api/relay', body, 'R');
+    const entries = got.data.items || [];
+    if (!entries.length) { await new Promise(r => setTimeout(r, 50)); continue; }
+    let completed = false;
+    for (const entry of entries) {
+      if (entry.seq !== nextSeq) break;
+      if (entry.kind === 'chunk') {
+        const buf = Buffer.from(entry.data, 'base64');
+        const { header, payload: p } = unpackChunkFrame(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+        let working = p;
+        if (header.isEncrypted) working = await decryptFramePayload(receiverAes, working);
+        if (header.isCompressed) working = await gunzipBytes(working);
+        Buffer.from(working).copy(received, header.rawOffset);
+        receivedBytes += working.byteLength;
+      } else if (entry.event?.kind === 'all-complete') completed = true;
+      nextSeq = entry.seq + 1;
+    }
+    writtenSeq = nextSeq - 1;
+    if (PATTERN === 'old' || completed) {
+      await post('/api/relay', { action: 'ack', code: sessionKey, role: 'receiver', token: receiverToken, ackedSeq: writtenSeq, complete: completed }, 'R');
+    }
+    if (completed) return { received, receivedBytes };
+  }
+}
+const [, receivedResult] = await Promise.all([senderLoop(), receiverLoop()]);
+const elapsedMs = Date.now() - transferStarted;
+const identical = receivedResult.received.equals(payload);
+console.log(`RESULT pattern=${PATTERN} mode=${MODE} size=${payload.length} identical=${identical} elapsedMs=${elapsedMs} throughputKBs=${Math.round(payload.length / elapsedMs)} relayHttpCalls=${relayHttpCalls} redisHttpCalls=${redisHttpCalls} sha=${createHash('sha256').update(receivedResult.received).digest('hex')}`);
 server.kill(); mock.close();
-process.exit(received?.equals(payload) ? 0 : 2);
+process.exit(identical ? 0 : 2);

@@ -54,6 +54,7 @@ import {
 } from '@/lib/client/relay';
 import type { RelayEvent, RelayState } from '@/lib/relay/protocol';
 import { triggerFileDownload, validateIncomingManifest } from '@/lib/webrtc/receiver';
+import { AutoDownloadQueue } from '@/lib/client/autoDownload';
 import { checkBrowserCapabilities } from '@/lib/client/capability';
 import { clearSessionSnapshot, readSessionSnapshot, writeSessionSnapshot } from '@/lib/client/sessionStorage';
 import { recordTransferHistory } from '@/lib/client/history';
@@ -250,6 +251,12 @@ export default function ReceiveFlow() {
   // Separate crypto worker for backup pieces so direct key/cleanup cannot
   // break backup decryption while both paths race.
   const relayWorkerBridgeRef = useRef<TransferWorkerBridge | null>(null);
+  // Verified files auto-download one at a time (no manual click needed);
+  // the manual Download button remains as fallback/re-download.
+  const autoDownloadQueueRef = useRef<AutoDownloadQueue | null>(null);
+  if (!autoDownloadQueueRef.current) {
+    autoDownloadQueueRef.current = new AutoDownloadQueue(triggerFileDownload);
+  }
 
   function markProgress() {
     lastProgressRef.current = Date.now();
@@ -1316,15 +1323,30 @@ export default function ReceiveFlow() {
     // Resume after the last acknowledged piece; restarting at 0 would
     // stall forever on already-deleted pieces.
     let nextSeq = startSeq;
-    for (;;) {
-      if (isCancelled()) return;
-      const result = await withRelayRetry(
-        () => relayRequest(credentials, 'get', { afterSeq: nextSeq - 1 }, 30_000),
+    // Highest seq actually written; acknowledged to the server piggybacked
+    // on a later get, never before the bytes are safely stored.
+    let writtenSeq = startSeq - 1;
+    const fetchBatch = (afterSeq: number, ackSeq: number) => {
+      const promise = withRelayRetry(
+        () => relayRequest(credentials, 'get', { afterSeq, ackedSeq: ackSeq }, 30_000),
         {
           isCancelled,
           onRetry: () => setPeerStatus('Network interrupted — reconnecting...')
         }
       );
+      // Awaited in the loop below; this branch only prevents an unhandled
+      // rejection while the current batch is still being written.
+      promise.catch(() => undefined);
+      return promise;
+    };
+    // Prefetch: the next batch downloads while the current one is being
+    // decrypted/written, and acknowledgements ride on get requests instead
+    // of a separate round trip per batch, so download bandwidth — not
+    // request latency — limits receiving speed.
+    let prefetched = fetchBatch(nextSeq - 1, writtenSeq);
+    for (;;) {
+      if (isCancelled()) return;
+      const result = await prefetched;
       const relay = result.relay as RelayState | null;
       if (!relay) throw new Error('This transfer code has expired. Please create a new transfer.');
       if (relay.status === 'cancelled') throw new Error('Backup was cancelled; waiting for sender to resume.');
@@ -1332,12 +1354,20 @@ export default function ReceiveFlow() {
       if (items.length > 0) markProgress();
       if (items.length === 0) {
         // Sender offline / between pieces: wait, resume where it stopped.
+        // This fetch also carries the latest written acknowledgement.
         if (Date.now() - lastProgressRef.current > 10_000) {
           setPeerStatus('Waiting for other device...');
         }
-        await sleep(500);
+        await sleep(300);
+        prefetched = fetchBatch(nextSeq - 1, writtenSeq);
         continue;
       }
+      let contiguousEnd = nextSeq - 1;
+      for (const entry of items) {
+        if (entry.seq !== contiguousEnd + 1) break;
+        contiguousEnd = entry.seq;
+      }
+      prefetched = fetchBatch(contiguousEnd, writtenSeq);
       let completed = false;
       for (const entry of items) {
         if (isCancelled()) return;
@@ -1361,14 +1391,18 @@ export default function ReceiveFlow() {
         }
         nextSeq = entry.seq + 1;
       }
-      // Acknowledge only after pieces are written; server deletes them.
-      await withRelayRetry(
-        () => relayRequest(credentials, 'ack', { ackedSeq: nextSeq - 1, complete: completed }, 30_000),
-        {
-          isCancelled,
-          onRetry: () => setPeerStatus('Network interrupted — reconnecting...')
-        }
-      );
+      writtenSeq = nextSeq - 1;
+      if (completed) {
+        // Final acknowledgement is explicit so the sender can complete
+        // even if no further get would carry it.
+        await withRelayRetry(
+          () => relayRequest(credentials, 'ack', { ackedSeq: writtenSeq, complete: true }, 30_000),
+          {
+            isCancelled,
+            onRetry: () => setPeerStatus('Network interrupted — reconnecting...')
+          }
+        );
+      }
       if (completed) {
         if (completedRef.current) return;
         completedRef.current = true;
@@ -1816,12 +1850,26 @@ export default function ReceiveFlow() {
         ...files.filter((file) => file.id !== context.meta.id),
         { id: context.meta.id, name: context.meta.name, blob: downloadableBlob }
       ]);
-      triggerFileDownload(downloadableBlob, context.meta.name);
+      setToast({ id: Date.now().toString(), type: 'success', text: 'Downloading to your device...' });
+      void autoDownloadQueueRef.current
+        ?.enqueue(context.meta.id, downloadableBlob, context.meta.name)
+        .then((triggered) => {
+          if (triggered) {
+            setToast({ id: Date.now().toString(), type: 'success', text: 'Saved to your device.' });
+          }
+        })
+        .catch(() => {
+          setToast({
+            id: Date.now().toString(),
+            type: 'error',
+            text: 'Tap Download below to save your file.'
+          });
+        });
       if (storage && blob.size <= 32 * 1024 * 1024) {
         await storage.cleanup?.();
       } else if (storage?.cleanup) {
         const cleanupFn = storage.cleanup;
-        setTimeout(() => void cleanupFn().catch(() => undefined), 60_000);
+        setTimeout(() => void cleanupFn().catch(() => undefined), 600_000);
       }
     }
 
@@ -2031,6 +2079,7 @@ export default function ReceiveFlow() {
     setIncoming([]);
     setReceivedTexts({});
     setReceivedDownloads([]);
+    autoDownloadQueueRef.current?.reset();
     setTotalReceived(0);
     speedTrackerRef.current.reset(0, performance.now());
     setSpeed(0);
