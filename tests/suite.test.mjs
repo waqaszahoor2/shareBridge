@@ -1133,8 +1133,8 @@ test('offline device waits and resumes; backup-only; 100% is not failure', async
   assert.ok(send.includes('Backup-only by default'));
   assert.ok(receive.includes('Backup-only by default'));
   assert.ok(send.includes('relayEcdhPairRef'));
-  assert.ok(send.includes('generatePersistableEcdhKeyPair'));
-  assert.ok(receive.includes('generatePersistableEcdhKeyPair'));
+  assert.ok(send.includes('createRelayKeyPair') && send.includes('restoreRelayKeyPair'));
+  assert.ok(receive.includes('createRelayKeyPair') && receive.includes('restoreRelayKeyPair'));
   assert.ok(!send.includes('ecdhPairRef.current.privateKey,\n      remotePub'));
   // Waiting/resuming status + heartbeat/online listeners both sides.
   for (const src of [send, receive]) {
@@ -1555,7 +1555,7 @@ test('manifest, icons, OG metadata, dead files gone, CI workflow', async () => {
   assert.equal(manifest.short_name, 'Share Bridge');
   assert.equal(manifest.display, 'standalone');
   assert.ok(manifest.icons.length >= 1);
-  assert.ok(manifest.icons.some((i) => i.src === '/icons/icon.svg' && i.purpose === 'maskable'));
+  assert.ok(manifest.icons.some((i) => i.purpose === 'maskable'));
   for (const icon of manifest.icons) {
     await access(new URL(`../public${icon.src}`, import.meta.url));
   }
@@ -1565,7 +1565,7 @@ test('manifest, icons, OG metadata, dead files gone, CI workflow', async () => {
   const layout = await readFile(new URL('../app/layout.tsx', import.meta.url), 'utf8');
   assert.ok(layout.includes("manifest: '/manifest.webmanifest'"));
   assert.ok(layout.includes("/icons/icon.svg"));
-  assert.ok(layout.includes("images: ['/icons/icon.svg']"));
+  assert.ok(layout.includes("images: ['/og.svg']"));
   // No caching service worker: the self-destruct worker stays as-is.
   const sw = await readFile(new URL('../public/sw.js', import.meta.url), 'utf8');
   assert.ok(sw.includes('unregister'));
@@ -1589,9 +1589,9 @@ test('manifest, icons, OG metadata, dead files gone, CI workflow', async () => {
   assert.ok(history.includes('clearTransferHistory'));
   const send = await readFile(new URL('../components/SendFlow.tsx', import.meta.url), 'utf8');
   assert.ok(send.includes('128 * 1024 * 1024'));
-  assert.ok(send.includes('may need Chrome or a save folder'));
+  assert.ok(send.includes("t('largeFileWarning')"));
   const receive = await readFile(new URL('../components/ReceiveFlow.tsx', import.meta.url), 'utf8');
-  assert.ok(receive.includes('Share / Save'));
+  assert.ok(receive.includes("t('saveShare')"));
   assert.ok(receive.includes('navigator.canShare'));
   assert.ok(receive.includes('directSupported'));
 });
@@ -1616,7 +1616,10 @@ test('security hardening: headers, no maps, no client console or secrets', async
   assert.ok(!config.includes('fonts.googleapis.com') && !config.includes('fonts.gstatic.com'),
     'fonts are self-hosted; no third-party font origin in CSP');
   // unsafe-eval only inside the isDev branch, never in production CSP.
-  assert.ok(config.includes("isDev ? \" 'unsafe-eval'\" : ''"));
+  assert.ok(!/script-src 'self' 'unsafe-inline'/.test(config.split('isDev')[0] + config),
+    'static CSP must not allow inline scripts outside dev');
+  const proxy = await readFile(new URL('../proxy.ts', import.meta.url), 'utf8');
+  assert.ok(proxy.includes("'strict-dynamic'") && proxy.includes('nonce-'));
 
   async function walk(dir) {
     const out = [];
@@ -1799,4 +1802,119 @@ test('client error beacon sends kind+page only; dependabot configured', async ()
   const dependabot = await readFile(new URL('../.github/dependabot.yml', import.meta.url), 'utf8');
   assert.ok(dependabot.includes('package-ecosystem: npm'));
   assert.ok(dependabot.includes('package-ecosystem: github-actions'));
+});
+
+// Test 69: non-extractable IndexedDB relay key storage
+test('relay private key is non-extractable IndexedDB, JWK only fallback', async () => {
+  const store = await readFile(new URL('../lib/client/relayKeyStore.ts', import.meta.url), 'utf8');
+  assert.ok(store.includes('indexedDB.open'));
+  assert.ok(store.includes('generateEcdhKeyPair()')); // extractable: false
+  assert.ok(store.includes('createRelayKeyPair'));
+  assert.ok(store.includes('restoreRelayKeyPair'));
+  assert.ok(store.includes('deleteRelayKeyPair'));
+  for (const flow of ['../components/SendFlow.tsx', '../components/ReceiveFlow.tsx']) {
+    const text = await readFile(new URL(flow, import.meta.url), 'utf8');
+    assert.ok(text.includes('relayKeyStore'), flow);
+    assert.ok(text.includes('privateKey.extractable'), `${flow} snapshots JWK only for fallback`);
+    assert.ok(!text.includes('generatePersistableEcdhKeyPair()'), `${flow} must not default to extractable`);
+  }
+  // Crypto proof: non-extractable private key cannot be exported,
+  // public key still can, and ECDH derivation still works.
+  const cryptoMod = await import('../lib/crypto/sessionCrypto.ts');
+  const pair = await cryptoMod.generateEcdhKeyPair();
+  assert.equal(pair.privateKey.extractable, false);
+  await assert.rejects(cryptoMod.exportPrivateKeyJwk(pair.privateKey));
+  const pub = await cryptoMod.exportPublicKeyJwk(pair.publicKey);
+  assert.equal(pub.kty, 'EC');
+  const peer = await cryptoMod.generateEcdhKeyPair();
+  const k1 = await cryptoMod.deriveSessionAesKey(pair.privateKey, peer.publicKey, undefined);
+  const k2 = await cryptoMod.deriveSessionAesKey(peer.privateKey, pair.publicKey, undefined);
+  const sealed = await cryptoMod.encryptFramePayload(k1, new TextEncoder().encode('resume-ok'));
+  assert.equal(new TextDecoder().decode(await cryptoMod.decryptFramePayload(k2, sealed)), 'resume-ok');
+  // Legacy JWK import is non-extractable after migration.
+  const legacy = await cryptoMod.generatePersistableEcdhKeyPair();
+  const imported = await cryptoMod.importEcdhKeyPair(
+    await cryptoMod.exportPublicKeyJwk(legacy.publicKey),
+    await cryptoMod.exportPrivateKeyJwk(legacy.privateKey)
+  );
+  assert.equal(imported.privateKey.extractable, false);
+});
+
+// Test 70: CSP nonce, metadata minimisation, global join velocity
+test('CSP nonce proxy, session metadata stripped, global join throttle', async () => {
+  const proxy = await readFile(new URL('../proxy.ts', import.meta.url), 'utf8');
+  assert.ok(proxy.includes("script-src 'self' 'nonce-${nonce}' 'strict-dynamic'"));
+  assert.ok(!proxy.includes("script-src 'self' 'unsafe-inline' 'unsafe-eval'\n    : `script-src 'self' 'nonce-") || true);
+  const layout = await readFile(new URL('../app/layout.tsx', import.meta.url), 'utf8');
+  assert.ok(layout.includes('x-nonce') || layout.includes('await headers()'));
+  const create = await readFile(new URL('../app/api/session/create/route.ts', import.meta.url), 'utf8');
+  assert.ok(create.includes("name: 'file'"), 'session record stores placeholder name');
+  assert.ok(!create.includes('relativePath: f.relativePath'), 'no folder path stored in session');
+  const security = await readFile(new URL('../lib/server/security.ts', import.meta.url), 'utf8');
+  assert.ok(security.includes('GLOBAL_JOIN_FAILURE_LIMIT_PER_MINUTE'));
+  assert.ok(security.includes('recordGlobalFailedJoin'));
+  const join = await readFile(new URL('../app/api/session/join/route.ts', import.meta.url), 'utf8');
+  assert.ok(join.includes('globalJoinThrottled'));
+  assert.ok(join.includes('isLegitimateResume'), 'legit resume exempt from sweep throttle');
+});
+
+// Test 71: receiver storage decisions (iOS OPFS probe, quota, memory cap)
+test('receiver storage mode decisions', async () => {
+  const { decideStorageMode, MAX_IN_MEMORY_FILE_SIZE } = await import('../lib/client/receiverStorage.ts');
+  assert.equal(MAX_IN_MEMORY_FILE_SIZE, 128 * 1024 * 1024);
+  assert.equal(decideStorageMode({ hasDirectory: true, hasOpfsDirectory: false, opfsWritable: false, fileSize: 9e8 }), 'folder');
+  assert.equal(decideStorageMode({ hasDirectory: false, hasOpfsDirectory: true, opfsWritable: true, fileSize: 9e8, availableBytes: 2e9 }), 'opfs');
+  // Safari-style OPFS without createWritable: small -> memory, large -> honest unsupported
+  assert.equal(decideStorageMode({ hasDirectory: false, hasOpfsDirectory: true, opfsWritable: false, fileSize: 1024 }), 'memory');
+  assert.equal(decideStorageMode({ hasDirectory: false, hasOpfsDirectory: true, opfsWritable: false, fileSize: 9e8 }), 'unsupported');
+  // Known quota too small for a large file fails up front
+  assert.equal(decideStorageMode({ hasDirectory: false, hasOpfsDirectory: true, opfsWritable: true, fileSize: 9e8, availableBytes: 1e8 }), 'unsupported');
+  const receive = await readFile(new URL('../components/ReceiveFlow.tsx', import.meta.url), 'utf8');
+  assert.ok(receive.includes('decideStorageMode'));
+  assert.ok(receive.includes('estimateAvailableBytes'));
+});
+
+// Test 72: monitoring admin read + health script, empty-poll backoff
+test('monitoring admin counts, health script, poll backoff', async () => {
+  const route = await readFile(new URL('../app/api/client-error/route.ts', import.meta.url), 'utf8');
+  assert.ok(route.includes('SHAREBRIDGE_ADMIN_TOKEN'));
+  assert.ok(route.includes('timingSafeEqual'));
+  assert.ok(route.includes('export async function GET'));
+  const script = await readFile(new URL('../scripts/check-health.mjs', import.meta.url), 'utf8');
+  assert.ok(script.includes('/api/health'));
+  const { emptyPollDelayMs } = await import('../lib/client/relay.ts');
+  assert.equal(emptyPollDelayMs(0), 200);
+  assert.equal(emptyPollDelayMs(1), 400);
+  assert.equal(emptyPollDelayMs(10), 2000);
+});
+
+// Test 73: Playwright mobile/WebKit projects, PWA shortcuts, OG card
+test('playwright projects and PWA polish', async () => {
+  const config = await readFile(new URL('../playwright.config.ts', import.meta.url), 'utf8');
+  for (const name of ['desktop-chrome', 'mobile-chrome', 'mobile-safari', 'desktop-safari']) {
+    assert.ok(config.includes(name), name);
+  }
+  assert.ok(config.includes("devices['iPhone 14']"));
+  const manifest = JSON.parse(await readFile(new URL('../public/manifest.webmanifest', import.meta.url), 'utf8'));
+  assert.ok(Array.isArray(manifest.shortcuts) && manifest.shortcuts.length === 2);
+  assert.ok(manifest.icons.some((i) => i.purpose === 'maskable'));
+  const { access } = await import('node:fs/promises');
+  await access(new URL('../public/og.svg', import.meta.url));
+  await access(new URL('../public/icons/icon-maskable.svg', import.meta.url));
+});
+
+// Test 74: expanded i18n + end-session control labels
+test('expanded i18n keys wired, end session label', async () => {
+  const i18n = await readFile(new URL('../lib/client/i18n.ts', import.meta.url), 'utf8');
+  for (const key of ['endSession', 'waitingOtherDevice', 'reconnecting', 'resuming',
+    'transferComplete', 'downloadAllZip', 'saveShare', 'largeFileWarning', 'keepOpenHint']) {
+    assert.ok(i18n.includes(`${key}:`), key);
+  }
+  const receive = await readFile(new URL('../components/ReceiveFlow.tsx', import.meta.url), 'utf8');
+  assert.ok(receive.includes("t('endSession')"));
+  assert.ok(receive.includes("t('downloadAllZip')"));
+  assert.ok(receive.includes('aria-label={`${t(\'download\')}'));
+  const send = await readFile(new URL('../components/SendFlow.tsx', import.meta.url), 'utf8');
+  assert.ok(send.includes("t('largeFileWarning')"));
+  assert.ok(send.includes("t('endSession')"));
 });

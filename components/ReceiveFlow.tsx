@@ -46,6 +46,7 @@ import {
 } from '@/lib/client/fallbackPolicy';
 import {
   base64ToArrayBuffer,
+  emptyPollDelayMs,
   relayAccept,
   relayRequest,
   relayState,
@@ -60,6 +61,14 @@ import { deriveSafetyNumber } from '@/lib/client/safetyNumber';
 import { assembleChunkParts } from '@/lib/client/chunkParts';
 import { checkBrowserCapabilities } from '@/lib/client/capability';
 import { clearSessionSnapshot, readSessionSnapshot, writeSessionSnapshot } from '@/lib/client/sessionStorage';
+import { createRelayKeyPair, deleteRelayKeyPair, restoreRelayKeyPair } from '@/lib/client/relayKeyStore';
+import {
+  MAX_IN_MEMORY_FILE_SIZE,
+  decideStorageMode,
+  estimateAvailableBytes,
+  requestPersistentStorage,
+  supportsOpfsDirectory
+} from '@/lib/client/receiverStorage';
 import { recordTransferHistory } from '@/lib/client/history';
 import { useWakeLock } from '@/lib/client/useWakeLock';
 import { TransferSpeedTracker, etaSeconds, progressPercent } from '@/lib/client/transferStats';
@@ -70,7 +79,6 @@ import {
   exportPrivateKeyJwk,
   exportPublicKeyJwk,
   generateEcdhKeyPair,
-  generatePersistableEcdhKeyPair,
   importEcdhKeyPair,
   importEcdhPublicKey,
   parseJoinInput
@@ -159,7 +167,6 @@ type IncomingPairInvite = {
   files: { name: string; size: number }[];
 };
 
-const MAX_IN_MEMORY_FILE_SIZE = 128 * 1024 * 1024;
 const STORAGE_KEY = 'peerbridge_receiver_session';
 const CHECKPOINT_INTERVAL_BYTES = 256 * 1024;
 
@@ -1157,24 +1164,29 @@ export default function ReceiveFlow() {
       if (!backupStartedAtRef.current) backupStartedAtRef.current = Date.now();
       if (!relayKeyPairRef.current) {
         // Restore the persisted backup key after reload (server rejects a
-        // different key once accepted), else generate + persist a new one.
+        // different key once accepted): non-extractable IndexedDB pair
+        // first, legacy sessionStorage JWK migrated, else a fresh pair.
+        let legacyPair: CryptoKeyPair | null = null;
         try {
           const stored = readSessionSnapshot(STORAGE_KEY);
           const parsed = stored ? JSON.parse(stored) : null;
           if (parsed?.relayPublicKey && parsed?.relayPrivateKey) {
-            relayKeyPairRef.current = await importEcdhKeyPair(parsed.relayPublicKey, parsed.relayPrivateKey);
+            legacyPair = await importEcdhKeyPair(parsed.relayPublicKey, parsed.relayPrivateKey);
           }
         } catch {}
-      }
-      if (!relayKeyPairRef.current) {
-        relayKeyPairRef.current = await generatePersistableEcdhKeyPair();
+        relayKeyPairRef.current =
+          (await restoreRelayKeyPair('receiver', legacyPair)) ||
+          (await createRelayKeyPair('receiver'));
         try {
           const stored = readSessionSnapshot(STORAGE_KEY);
           const base = stored ? JSON.parse(stored) : {};
           writeSessionSnapshot(STORAGE_KEY, JSON.stringify({
             ...base,
             relayPublicKey: await exportPublicKeyJwk(relayKeyPairRef.current.publicKey),
-            relayPrivateKey: await exportPrivateKeyJwk(relayKeyPairRef.current.privateKey)
+            // Private bytes only for the extractable fallback pair.
+            relayPrivateKey: relayKeyPairRef.current.privateKey.extractable
+              ? await exportPrivateKeyJwk(relayKeyPairRef.current.privateKey)
+              : undefined
           }));
         } catch {}
       }
@@ -1380,6 +1392,7 @@ export default function ReceiveFlow() {
     // of a separate round trip per batch, so download bandwidth — not
     // request latency — limits receiving speed.
     let prefetched = fetchBatch(nextSeq - 1, writtenSeq);
+    let emptyStreak = 0;
     for (;;) {
       if (isCancelled()) return;
       const result = await prefetched;
@@ -1387,14 +1400,16 @@ export default function ReceiveFlow() {
       if (!relay) throw new Error('This transfer code has expired. Please create a new transfer.');
       if (relay.status === 'cancelled') throw new Error('Backup was cancelled; waiting for sender to resume.');
       const items = result.items || [];
-      if (items.length > 0) markProgress();
+      if (items.length > 0) { markProgress(); emptyStreak = 0; }
       if (items.length === 0) {
         // Sender offline / between pieces: wait, resume where it stopped.
         // This fetch also carries the latest written acknowledgement.
+        // Poll backs off to 2s so hours of waiting stay cheap.
         if (Date.now() - lastProgressRef.current > 10_000) {
           setPeerStatus('Waiting for other device...');
         }
-        await sleep(200);
+        await sleep(emptyPollDelayMs(emptyStreak));
+        emptyStreak += 1;
         prefetched = fetchBatch(nextSeq - 1, writtenSeq);
         continue;
       }
@@ -1453,6 +1468,7 @@ export default function ReceiveFlow() {
         updateState('completed');
         setPeerStatus('Transfer complete');
         clearSessionSnapshot(STORAGE_KEY);
+        void deleteRelayKeyPair('receiver');
         setToast({ id: Date.now().toString(), type: 'success', text: 'All files received.' });
         // Confirm to sender via signal as well as the ack above, and give
         // it time to observe completion before purging (it may be offline
@@ -1798,9 +1814,7 @@ export default function ReceiveFlow() {
   }
 
   function supportsOriginPrivateFileSystem() {
-    if (typeof navigator === 'undefined') return false;
-    const storage = navigator.storage as (StorageManager & { getDirectory?: unknown }) | undefined;
-    return typeof storage?.getDirectory === 'function';
+    return supportsOpfsDirectory();
   }
 
   async function prepareStorage(meta: FileMeta, resumeExisting = false): Promise<PreparedStorage | null> {
@@ -1816,21 +1830,44 @@ export default function ReceiveFlow() {
     }
 
     if (supportsOriginPrivateFileSystem()) {
-      const storage = navigator.storage as StorageManager & {
-        getDirectory: () => Promise<DirectoryHandleLike>;
-      };
-      const root = await storage.getDirectory();
-      const checkpoint = resumeExisting ? await getTransferCheckpoint(meta.name, meta.size) : null;
-      const temporaryName = checkpoint?.opfsTempName || `peerbridge-${crypto.randomUUID()}`;
-      const handle = await root.getFileHandle(temporaryName, { create: true });
-      return {
-        writer: await handle.createWritable({ keepExistingData: Boolean(checkpoint) }),
-        getFile: () => handle.getFile(),
-        saveDirectly: false,
-        opfsTempName: temporaryName,
-        existingBytes: checkpoint?.flushedByteOffset ?? 0,
-        cleanup: () => root.removeEntry?.(temporaryName) ?? Promise.resolve()
-      };
+      try {
+        const storage = navigator.storage as StorageManager & {
+          getDirectory: () => Promise<DirectoryHandleLike>;
+        };
+        const root = await storage.getDirectory();
+        const checkpoint = resumeExisting ? await getTransferCheckpoint(meta.name, meta.size) : null;
+        const temporaryName = checkpoint?.opfsTempName || `peerbridge-${crypto.randomUUID()}`;
+        const handle = await root.getFileHandle(temporaryName, { create: true });
+        // iOS Safari OPFS may lack createWritable on the main thread;
+        // probe it instead of assuming getDirectory means writable.
+        const mode = decideStorageMode({
+          hasDirectory: false,
+          hasOpfsDirectory: true,
+          opfsWritable: typeof handle.createWritable === 'function',
+          fileSize: meta.size,
+          availableBytes: await estimateAvailableBytes()
+        });
+        if (mode === 'opfs') {
+          void requestPersistentStorage();
+          return {
+            writer: await handle.createWritable({ keepExistingData: Boolean(checkpoint) }),
+            getFile: () => handle.getFile(),
+            saveDirectly: false,
+            opfsTempName: temporaryName,
+            existingBytes: checkpoint?.flushedByteOffset ?? 0,
+            cleanup: () => root.removeEntry?.(temporaryName) ?? Promise.resolve()
+          };
+        }
+        if (mode === 'unsupported') {
+          throw new Error(
+            'Not enough free space on this device for this file. Free up space, choose a save folder, or use a smaller file.'
+          );
+        }
+        // mode 'memory': OPFS not writable here, small file fits in RAM.
+      } catch (cause) {
+        if (meta.size > MAX_IN_MEMORY_FILE_SIZE) throw cause;
+        // Small file: fall through to in-memory instead of failing.
+      }
     }
 
     if (meta.size > MAX_IN_MEMORY_FILE_SIZE) {
@@ -2104,6 +2141,7 @@ export default function ReceiveFlow() {
       }
     } catch {}
     cleanupConnection(true);
+    void deleteRelayKeyPair('receiver');
     setState('cancelled');
     setPeerStatus('Transfer cancelled by receiver');
   }
@@ -2281,7 +2319,7 @@ export default function ReceiveFlow() {
             <FileMetadata files={incoming} totalBytes={totalBytes} />
             <div className="actionRow">
               <button type="button" className="button buttonGhost" onClick={cancelTransfer}>
-                {t('cancelTransfer')}
+                {t('endSession')}
               </button>
             </div>
           </div>
@@ -2293,7 +2331,7 @@ export default function ReceiveFlow() {
               <IconCheck width={28} height={28} />
             </div>
             <h3>Files Received</h3>
-            <p>All files arrived successfully.</p>
+            <p>{t('allFilesArrived')}</p>
             {receiverProgress}
 
             {remotePeerDevice && !pairSaved && (
@@ -2338,7 +2376,7 @@ export default function ReceiveFlow() {
                     onClick={() => void downloadReceivedZip()}
                   >
                     <IconDownload />
-                    <span>{isZipping ? 'Creating ZIP...' : 'Download All as ZIP'}</span>
+                    <span>{isZipping ? 'Creating ZIP...' : t('downloadAllZip')}</span>
                   </button>
                 )}
                 <div className="downloadList">
@@ -2356,18 +2394,20 @@ export default function ReceiveFlow() {
                         <button
                           type="button"
                           className="button buttonGhost buttonSmall"
+                          aria-label={`${t('saveShare')} ${file.name}`}
                           onClick={() => void shareReceivedFile(file)}
                         >
-                          <span>Share / Save</span>
+                          <span>{t('saveShare')}</span>
                         </button>
                       )}
                       <button
                         type="button"
                         className="button buttonGhost buttonSmall"
+                        aria-label={`${t('download')} ${file.name}`}
                         onClick={() => triggerFileDownload(file.blob, file.name)}
                       >
                         <IconDownload />
-                        <span>Download</span>
+                        <span>{t('download')}</span>
                       </button>
                     </div>
                   ))}

@@ -119,11 +119,11 @@ export async function generateEcdhKeyPair(): Promise<CryptoKeyPair> {
 }
 
 /**
- * Extractable pair for the backup path only, so it can be persisted in
- * session storage and survive a tab reload: the server rejects a
- * different key once the backup is offered/accepted, so a fresh pair
- * after reload would break resume. Stored alongside the session token
- * and join secret, which already live in session storage.
+ * Extractable pair ONLY as fallback when IndexedDB key storage fails
+ * (see lib/client/relayKeyStore.ts): the preferred backup pair is
+ * non-extractable in IndexedDB. The server rejects a different key
+ * once the backup is offered/accepted, so the pair must survive reload
+ * one way or the other.
  */
 export async function generatePersistableEcdhKeyPair(): Promise<CryptoKeyPair> {
   return globalThis.crypto.subtle.generateKey(
@@ -147,7 +147,9 @@ export async function importEcdhKeyPair(
       'jwk',
       privateJwk,
       { name: 'ECDH', namedCurve: 'P-256' },
-      true,
+      // Non-extractable: a legacy JWK pair migrated into IndexedDB can
+      // never be exported again.
+      false,
       ['deriveBits']
     )
   ]);

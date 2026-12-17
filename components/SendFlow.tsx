@@ -64,7 +64,6 @@ import {
   exportPrivateKeyJwk,
   exportPublicKeyJwk,
   generateEcdhKeyPair,
-  generatePersistableEcdhKeyPair,
   generateSessionSecret,
   importEcdhKeyPair,
   importEcdhPublicKey
@@ -81,6 +80,7 @@ import {
   type PairedDevice
 } from '@/lib/crypto/devicePairing';
 import { clearSessionSnapshot, readSessionSnapshot, writeSessionSnapshot } from '@/lib/client/sessionStorage';
+import { createRelayKeyPair, deleteRelayKeyPair, restoreRelayKeyPair } from '@/lib/client/relayKeyStore';
 import { recordTransferHistory } from '@/lib/client/history';
 import { useWakeLock } from '@/lib/client/useWakeLock';
 import { deriveSafetyNumber } from '@/lib/client/safetyNumber';
@@ -234,6 +234,7 @@ export default function SendFlow() {
     setPeerStatus('Transfer complete');
     setEta(0);
     clearSessionSnapshot(SENDER_STORAGE_KEY);
+    void deleteRelayKeyPair('sender');
     setToast({ id: Date.now().toString(), type: 'success', text: 'All files sent successfully.' });
     setIsApproving(false);
     const sessionKey = sessionIdRef.current || codeRef.current;
@@ -265,7 +266,13 @@ export default function SendFlow() {
           files: getActiveManifestFiles(),
           expiresAt: Date.now() + OFFLINE_WAIT_CAP_MS,
           relayPublicKey: pair ? await exportPublicKeyJwk(pair.publicKey) : base.relayPublicKey,
-          relayPrivateKey: pair ? await exportPrivateKeyJwk(pair.privateKey) : base.relayPrivateKey
+          // Private key bytes are snapshotted ONLY for the extractable
+          // fallback pair; the normal pair is non-extractable in
+          // IndexedDB and exportKey would reject.
+          relayPrivateKey:
+            pair && pair.privateKey.extractable
+              ? await exportPrivateKeyJwk(pair.privateKey)
+              : undefined
         })
       );
     } catch {}
@@ -293,8 +300,7 @@ export default function SendFlow() {
   const hasLargeFile = selected.some((item) => item.file.size > 128 * 1024 * 1024);
   const largeFileWarning = hasLargeFile ? (
     <div className="relayWarningBanner" role="note">
-      <strong>Large file:</strong> the other device may need Chrome or a save folder to
-      receive it. Keep both devices online until it finishes.
+{t('largeFileWarning')}
     </div>
   ) : null;
   const totalProgress = totalBytes ? Math.min(100, (sentBytes / totalBytes) * 100) : 0;
@@ -444,12 +450,11 @@ export default function SendFlow() {
     relayPublicKey?: JsonWebKey;
     relayPrivateKey?: JsonWebKey;
   }) {
-    if (parsed.relayPublicKey && parsed.relayPrivateKey) {
-      relayEcdhPairRef.current = await importEcdhKeyPair(
-        parsed.relayPublicKey,
-        parsed.relayPrivateKey
-      ).catch(() => null);
-    }
+    const legacyPair =
+      parsed.relayPublicKey && parsed.relayPrivateKey
+        ? await importEcdhKeyPair(parsed.relayPublicKey, parsed.relayPrivateKey).catch(() => null)
+        : null;
+    relayEcdhPairRef.current = await restoreRelayKeyPair('sender', legacyPair);
     const sessionKey = parsed.sessionId || parsed.code;
     let status = '';
     try {
@@ -1193,7 +1198,8 @@ export default function SendFlow() {
     const workerBridge = relayWorkerBridgeRef.current;
 
     if (!relayEcdhPairRef.current) {
-      relayEcdhPairRef.current = await generatePersistableEcdhKeyPair();
+      relayEcdhPairRef.current =
+        (await restoreRelayKeyPair('sender', null)) || (await createRelayKeyPair('sender'));
       void persistSenderSnapshot();
     }
     const pubJwk = await exportPublicKeyJwk(relayEcdhPairRef.current.publicKey);
@@ -2094,7 +2100,7 @@ export default function SendFlow() {
                 setState('cancelled');
                 setPeerStatus('Transfer cancelled');
               }}>
-                {t('cancelTransfer')}
+                {t('endSession')}
               </button>
             </div>
           </div>

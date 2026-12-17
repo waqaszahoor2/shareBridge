@@ -4,6 +4,7 @@ import AppHeader from '@/components/AppHeader';
 import ServiceWorkerRegistration from '@/components/ServiceWorkerRegistration';
 import ClientErrorBeacon from '@/components/ClientErrorBeacon';
 import Link from 'next/link';
+import { headers } from 'next/headers';
 import './globals.css';
 
 const uiFont = Plus_Jakarta_Sans({
@@ -45,13 +46,13 @@ export const metadata: Metadata = {
     siteName: 'Share Bridge',
     locale: 'en_US',
     type: 'website',
-    images: [{ url: '/icons/icon.svg', alt: 'Share Bridge' }]
+    images: [{ url: '/og.svg', width: 1200, height: 627, alt: 'Share Bridge' }]
   },
   twitter: {
     card: 'summary_large_image',
     title: 'Share Bridge — Send Files Between Devices',
     description: 'Send files and text between devices. Works across networks.',
-    images: ['/icons/icon.svg']
+    images: ['/og.svg']
   }
 };
 
@@ -61,7 +62,11 @@ export const viewport: Viewport = {
   themeColor: '#0B0F17'
 };
 
-export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
+export default async function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
+  // Reading x-nonce opts pages into dynamic rendering so Next.js can
+  // stamp the per-request CSP nonce (proxy.ts) onto its scripts,
+  // removing the need for script-src 'unsafe-inline' in production.
+  await headers();
   return (
     <html lang="en" suppressHydrationWarning>
       <body className={`${uiFont.variable} ${monoFont.variable}`} suppressHydrationWarning>

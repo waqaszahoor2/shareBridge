@@ -206,16 +206,18 @@ export async function POST(request: Request) {
               ? f.rawFileSize
               : f.size;
 
+          // Metadata minimisation: the session record needs only ids and
+          // sizes for validation/limits. Real names, types and folder
+          // paths are NOT stored server-side here; the receiver learns
+          // them from the approved transfer manifest, and the sender
+          // already holds them locally.
           files.push({
             id: fileId,
-            name: String(f.name).trim().slice(0, 255),
+            name: 'file',
             size: f.size,
             rawFileSize,
             isCompressed: f.isCompressed === true,
-            type: String(f.type || 'application/octet-stream').slice(0, 120),
-            ...(typeof f.relativePath === 'string' && f.relativePath.trim()
-              ? { relativePath: f.relativePath.trim().slice(0, 512) }
-              : {}),
+            type: 'application/octet-stream',
             ...(f.isStreamedZip === true ? { isStreamedZip: true } : {})
           });
         }

@@ -7,9 +7,10 @@ import { useEffect, useState } from 'react';
  *
  * Coverage is deliberately scoped to the main screens and controls
  * (header, home, send/receive headings and buttons, status labels,
- * progress labels, safety number, expiry countdown, join form). Long
- * explanatory copy, toasts, and error detail strings remain English for
- * now; every key below exists in all three languages so nothing falls
+ * progress labels, safety number, expiry countdown, join form, waiting/
+ * reconnecting/resuming status, completion, download/share, end-session,
+ * large-file and keep-open hints). Toasts and error detail strings remain
+ * English for now; every key below exists in all three languages so nothing falls
  * back half-translated inside the covered surface.
  */
 export type Language = 'en' | 'ur' | 'roman';
@@ -93,7 +94,24 @@ const en = {
   decline: 'Decline',
   privacy: 'Privacy',
   terms: 'Terms',
-  language: 'Language'
+  language: 'Language',
+  endSession: 'End session now',
+  waitingOtherDevice: 'Waiting for other device...',
+  reconnecting: 'Reconnecting...',
+  resuming: 'Resuming...',
+  transferComplete: 'Transfer complete',
+  filesReceived: 'Files Received',
+  allFilesArrived: 'All files arrived successfully.',
+  allFilesSent: 'All files were sent successfully.',
+  download: 'Download',
+  downloadAllZip: 'Download All as ZIP',
+  saveShare: 'Save / Share',
+  waitingApprovalHint: 'Waiting for the sender to approve this device...',
+  largeFileWarning: 'Large file: the other device may need Chrome or a save folder to receive it. Keep both devices online until it finishes.',
+  keepOpenHint: 'Keep this page open until the transfer finishes. If the other device goes offline, this page waits and resumes where it stopped.',
+  codeValidHint: 'Codes stay valid for 10 minutes while this page is open.',
+  tryAgain: 'Try Again',
+  newTransfer: 'New Transfer'
 } as const;
 
 export type I18nKey = keyof typeof en;
@@ -168,7 +186,24 @@ const ur: Record<I18nKey, string> = {
   decline: 'مسترد کریں',
   privacy: 'پرائیویسی',
   terms: 'شرائط',
-  language: 'زبان'
+  language: 'زبان',
+  endSession: 'سیشن ابھی ختم کریں',
+  waitingOtherDevice: 'دوسری ڈیوائس کا انتظار...',
+  reconnecting: 'دوبارہ کنیکٹ ہو رہا ہے...',
+  resuming: 'وہیں سے جاری ہے...',
+  transferComplete: 'ٹرانسفر مکمل',
+  filesReceived: 'فائلیں موصول ہو گئیں',
+  allFilesArrived: 'تمام فائلیں کامیابی سے پہنچ گئیں۔',
+  allFilesSent: 'تمام فائلیں کامیابی سے بھیج دی گئیں۔',
+  download: 'ڈاؤن لوڈ',
+  downloadAllZip: 'سب ZIP میں ڈاؤن لوڈ کریں',
+  saveShare: 'محفوظ / شیئر کریں',
+  waitingApprovalHint: 'بھیجنے والے کی منظوری کا انتظار...',
+  largeFileWarning: 'بڑی فائل: دوسری ڈیوائس کو Chrome یا سیو فولڈر درکار ہو سکتا ہے۔ مکمل ہونے تک دونوں ڈیوائسز آن لائن رکھیں۔',
+  keepOpenHint: 'ٹرانسفر مکمل ہونے تک یہ صفحہ کھلا رکھیں۔ اگر دوسری ڈیوائس آف لائن ہو جائے تو یہ صفحہ انتظار کر کے وہیں سے جاری کرے گا۔',
+  codeValidHint: 'کوڈ اس صفحے کے کھلے رہنے تک 10 منٹ درست رہتا ہے۔',
+  tryAgain: 'دوبارہ کوشش کریں',
+  newTransfer: 'نیا ٹرانسفر'
 };
 
 const roman: Record<I18nKey, string> = {
@@ -241,7 +276,24 @@ const roman: Record<I18nKey, string> = {
   decline: 'Decline karein',
   privacy: 'Privacy',
   terms: 'Terms',
-  language: 'Language'
+  language: 'Language',
+  endSession: 'Session abhi khatam karein',
+  waitingOtherDevice: 'Doosri device ka intezaar...',
+  reconnecting: 'Dobara connect ho raha hai...',
+  resuming: 'Wahin se jaari hai...',
+  transferComplete: 'Transfer mukammal',
+  filesReceived: 'Files mil gayi',
+  allFilesArrived: 'Saari files kamyabi se pohanch gayi.',
+  allFilesSent: 'Saari files kamyabi se bhej di gayi.',
+  download: 'Download',
+  downloadAllZip: 'Sab ZIP mein download karein',
+  saveShare: 'Save / Share karein',
+  waitingApprovalHint: 'Sender ki approval ka intezaar...',
+  largeFileWarning: 'Bari file: doosri device ko Chrome ya save folder chahiye ho sakta hai. Mukammal honay tak dono devices online rakhein.',
+  keepOpenHint: 'Transfer mukammal honay tak ye page khula rakhein. Agar doosri device offline ho jaye to ye page intezaar kar ke wahin se jaari karega.',
+  codeValidHint: 'Code is page ke khulay rehnay tak 10 minute durust rehta hai.',
+  tryAgain: 'Dobara koshish karein',
+  newTransfer: 'Naya Transfer'
 };
 
 export const STRINGS: Record<Language, Record<I18nKey, string>> = { en, ur, roman };

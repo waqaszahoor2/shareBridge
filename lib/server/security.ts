@@ -227,3 +227,33 @@ export function noStoreJson(data: unknown, init: ResponseInit = {}) {
   headers.set('Content-Type', 'application/json; charset=utf-8');
   return new Response(JSON.stringify(data), { ...init, headers });
 }
+
+/**
+ * Global failed-join velocity: per-IP and per-code limits do not stop a
+ * botnet sweeping the 6-digit space looking for live sessions (each
+ * guess is a different IP and a different code). Every failed join —
+ * including codes that do not exist — feeds one global per-minute
+ * counter; past the threshold, new (non-resume) joins get a generic
+ * 429 until the minute rolls over. Legitimate resume with the real
+ * token is exempt in the join route, and normal traffic is orders of
+ * magnitude below the threshold.
+ */
+export const GLOBAL_JOIN_FAILURE_LIMIT_PER_MINUTE = 600;
+
+function globalJoinFailureKey(nowMs: number = Date.now()): string {
+  return `pb:joinfail:global:${Math.floor(nowMs / 60_000)}`;
+}
+
+export async function recordGlobalFailedJoin(): Promise<number> {
+  return incrementWithTtl(globalJoinFailureKey(), 90);
+}
+
+export async function globalFailedJoinCount(): Promise<number> {
+  const raw = await get(globalJoinFailureKey());
+  const count = Number(raw ?? '0');
+  return Number.isFinite(count) && count > 0 ? count : 0;
+}
+
+export function globalJoinThrottled(failuresThisMinute: number): boolean {
+  return failuresThisMinute >= GLOBAL_JOIN_FAILURE_LIMIT_PER_MINUTE;
+}

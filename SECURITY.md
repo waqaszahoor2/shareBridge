@@ -18,10 +18,10 @@
 - **Strict headers:** CSP locked to same-origin (no third-party script,
   style, font, frame or connect origins; no eval in production), HSTS,
   COOP/CORP/COEP, `frame-ancestors 'none'`, restrictive Permissions-Policy.
-  `script-src` keeps `'unsafe-inline'` for Next.js hydration bootstrap in
-  this statically rendered app; removing it requires per-request nonces
-  and dynamic rendering. Inline style *attributes* are allowed separately
-  (`style-src-attr`) for progress-bar widths.
+  Production `script-src` uses a per-request nonce + `'strict-dynamic'`
+  (`proxy.ts`; pages render dynamically) — no `'unsafe-inline'`, no eval.
+  Inline style *attributes* remain allowed separately (`style-src-attr`)
+  for progress-bar widths.
 - **End-to-end encryption** of file contents (ECDH + AES-256-GCM, fresh IV
   per frame), safety number on both devices to detect key substitution,
   sender approval before any file metadata is disclosed to a receiver.
@@ -39,12 +39,21 @@ legitimate use, so they are deliberately not used. The real protection
 is that the client holds no secrets and no authority: a modified client
 can only make requests the server independently validates.
 
-Remaining risks: session tokens and the persisted key pair live in
-`sessionStorage` for offline resume (an XSS bug would expose them; CSP
-and the no-sink rule are the mitigation — HttpOnly cookies would need a
-redesign of the token flow); file names/sizes are visible to the server
-(contents are encrypted); the 6-hour offline-wait window is a long
-session lifetime by design; auto-download can be blocked by browsers.
+Remaining risks: the backup ECDH private key is non-extractable in
+IndexedDB (`lib/client/relayKeyStore.ts`, JWK in `sessionStorage` only
+when IndexedDB storage fails), but session tokens and the link secret
+still live in `sessionStorage` for offline resume (an XSS bug would
+expose them; CSP and the no-sink rule are the mitigation — HttpOnly
+cookies would need a redesign of the token flow). File contents are
+encrypted; the session record stores only ids/sizes, but the approved
+relay manifest still carries names/types/sizes to the server (the
+receiver needs them before key agreement completes). The 6-hour
+offline-wait window is a long session lifetime by design (visible
+countdown + End session control; keys/snapshots are deleted on
+complete/cancel); auto-download can be blocked by browsers. Code-space
+sweeping is throttled per-IP, per-code, and by a global failed-join
+velocity cap, but a 6-digit code is inherently guessable — sender
+approval + the safety number are the real defence.
 
 ## Reporting
 

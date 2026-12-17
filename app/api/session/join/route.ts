@@ -1,4 +1,4 @@
-import { createSecret, enforceRateLimit, failedJoinCount, hashSecret, isSameOrigin, joinFailureRetryAfterSeconds, noStoreJson, normalizeSessionKey, PROVISIONAL_CLAIM_TTL_SECONDS, recordFailedJoin, safeSecretEquals, SESSION_TTL_SECONDS, rateLimitHeaders } from '@/lib/server/security';
+import { createSecret, enforceRateLimit, failedJoinCount, hashSecret, isSameOrigin, joinFailureRetryAfterSeconds, noStoreJson, normalizeSessionKey, PROVISIONAL_CLAIM_TTL_SECONDS, recordFailedJoin, recordGlobalFailedJoin, globalFailedJoinCount, globalJoinThrottled, safeSecretEquals, SESSION_TTL_SECONDS, rateLimitHeaders } from '@/lib/server/security';
 import { get, hasRedis, put, putIfAbsent } from '@/lib/server/store';
 import { extendSessionTtl } from '@/lib/server/sessionKeys';
 import type { FileMeta } from '@/lib/types';
@@ -121,6 +121,20 @@ export async function POST(request: Request) {
 
     const rawSession = await get(`pb:session:${code}`);
     if (!rawSession) {
+      // Code-space sweeping: count misses globally and throttle hard
+      // once the whole service sees abnormal failure velocity.
+      const failures = await recordGlobalFailedJoin().catch(() => 0);
+      if (globalJoinThrottled(failures)) {
+        return noStoreJson(
+          {
+            success: false,
+            error: 'Too many attempts. Please wait a minute and try again.',
+            code: 'RATE_LIMITED',
+            reasons: ['Please wait a minute, or ask the sender for a new code.']
+          },
+          { status: 429, headers: rateLimitHeaders() }
+        );
+      }
       return noStoreJson(
         {
           success: false,
@@ -206,6 +220,20 @@ export async function POST(request: Request) {
 
     const isLegitimateResume = Boolean(existingClaimRaw) && isSameReceiverToken && isSameReceiverId;
 
+    // Global sweep throttle: non-resume joins pause during abnormal
+    // service-wide failure velocity (botnet code enumeration).
+    if (!isLegitimateResume && globalJoinThrottled(await globalFailedJoinCount().catch(() => 0))) {
+      return noStoreJson(
+        {
+          success: false,
+          error: 'Too many attempts. Please wait a minute and try again.',
+          code: 'RATE_LIMITED',
+          reasons: ['Please wait a minute, or ask the sender for a new code.']
+        },
+        { status: 429, headers: rateLimitHeaders() }
+      );
+    }
+
     // Per-code throttle: repeated failed joins against this code (from any
     // addresses) back off. A receiver resuming with the real token is
     // exempt, so other people's failures cannot lock them out.
@@ -229,7 +257,7 @@ export async function POST(request: Request) {
         receiverId = existingClaim.receiverId || receiverIdParam || `rec_${createSecret().slice(0, 16)}`;
         receiverToken = resumeTokenParam;
       } else {
-        await recordFailedJoin(code);
+        await recordFailedJoin(code); await recordGlobalFailedJoin().catch(() => 0);
         return noStoreJson(
           {
             success: false,
@@ -245,7 +273,7 @@ export async function POST(request: Request) {
       }
     } else {
       if (['approved', 'signaling', 'connected', 'transferring'].includes(sessionObj.status || '')) {
-        await recordFailedJoin(code);
+        await recordFailedJoin(code); await recordGlobalFailedJoin().catch(() => 0);
         return noStoreJson(
           {
             success: false,
@@ -276,7 +304,7 @@ export async function POST(request: Request) {
       );
 
       if (!claimed) {
-        await recordFailedJoin(code);
+        await recordFailedJoin(code); await recordGlobalFailedJoin().catch(() => 0);
         return noStoreJson(
           {
             success: false,

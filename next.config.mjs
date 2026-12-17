@@ -22,12 +22,10 @@ const nextConfig = {
       "frame-src 'none'",
       "object-src 'none'",
       "manifest-src 'self'",
-      // 'unsafe-inline' is required by Next.js hydration bootstrap scripts
-      // in a statically rendered app; removing it needs per-request nonces
-      // (dynamic rendering on every page). Everything else is locked to
-      // same-origin, there is no eval in production, and no third-party
-      // script origin is allowed, so injected external code cannot load.
-      `script-src 'self' 'unsafe-inline'${isDev ? " 'unsafe-eval'" : ''}`,
+      // Pages get a per-request nonce CSP from proxy.ts (no
+      // 'unsafe-inline' in production). This static header covers API
+      // and asset responses, where no script executes at all.
+      `script-src 'self'${isDev ? " 'unsafe-inline' 'unsafe-eval'" : ''}`,
       // Fonts are self-hosted by next/font at build time; no Google Fonts
       // origin is needed. Inline style attributes (progress widths) are
       // allowed via style-src-attr only, not style elements.

@@ -156,3 +156,14 @@ export function base64ToArrayBuffer(value: string): ArrayBuffer {
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+/**
+ * Empty-poll backoff for the receiver get loop: while the sender is
+ * offline/between pieces, polling every 200 ms for hours burns server
+ * requests for nothing. Back off 200ms -> 2s cap (resume latency stays
+ * <=2s), reset the moment items arrive.
+ */
+export function emptyPollDelayMs(emptyStreak: number): number {
+  if (!Number.isFinite(emptyStreak) || emptyStreak <= 0) return 200;
+  return Math.min(2_000, 200 * 2 ** Math.min(emptyStreak, 4));
+}
