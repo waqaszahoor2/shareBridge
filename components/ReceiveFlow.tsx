@@ -33,6 +33,14 @@ import {
 import { sha256Hex } from '@/lib/crypto/sessionCrypto';
 import { sendControl } from '@/lib/webrtc/dataChannel';
 import {
+  BACKUP_OFFER_WAIT_MS,
+  BACKUP_REQUEST_REPEAT_MS,
+  DISCONNECT_GRACE_MS,
+  backupWaitExpired,
+  resumeNextSeq,
+  shouldSwitchToBackup
+} from '@/lib/client/fallbackPolicy';
+import {
   base64ToArrayBuffer,
   relayAccept,
   relayRequest,
@@ -219,6 +227,87 @@ export default function ReceiveFlow() {
   const relayDeadlineRef = useRef(0);
   const completedFileIdsRef = useRef<Set<string>>(new Set());
   const directConnectedRef = useRef(false);
+  // Last demonstrable progress (control message, bytes, saved file).
+  // Channels opening / "Transferring" at 0 bytes is NOT progress.
+  const lastProgressRef = useRef(0);
+  const progressWatchdogRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const disconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastBackupRequestRef = useRef(0);
+  const backupSessionRef = useRef<{ code: string; token: string } | null>(null);
+  // Reused across backup re-accepts: the server rejects a different key
+  // once accepted, so generating a fresh pair per attempt broke retries.
+  const relayKeyPairRef = useRef<CryptoKeyPair | null>(null);
+
+  function markProgress() {
+    lastProgressRef.current = Date.now();
+  }
+
+  function stopProgressWatchdog() {
+    if (progressWatchdogRef.current) clearInterval(progressWatchdogRef.current);
+    progressWatchdogRef.current = null;
+    if (disconnectTimerRef.current) clearTimeout(disconnectTimerRef.current);
+    disconnectTimerRef.current = null;
+  }
+
+  /**
+   * Ask the sender to switch to the backup connection and keep the watcher
+   * alive until it is accepted. Safe to call repeatedly; re-asks are
+   * throttled. Never terminal by itself.
+   */
+  function requestBackup(session?: { code: string; token: string }) {
+    const target = session || backupSessionRef.current;
+    if (!target || relayStartedRef.current || userCancelledRef.current) return;
+    if (!readSettings().allowRelayFallback) return;
+    backupSessionRef.current = target;
+    if (!relayDeadlineRef.current) {
+      relayDeadlineRef.current = Date.now() + BACKUP_OFFER_WAIT_MS;
+    }
+    setPeerStatus('Reconnecting...');
+    startRelayWatcher(target);
+    const now = Date.now();
+    if (now - lastBackupRequestRef.current >= BACKUP_REQUEST_REPEAT_MS) {
+      lastBackupRequestRef.current = now;
+      void sendSignal({
+        code: target.code,
+        role: 'receiver',
+        token: target.token,
+        type: 'relay-request',
+        payload: { at: now }
+      }).catch(() => undefined);
+    }
+  }
+
+  function startProgressWatchdog(session: { code: string; token: string }) {
+    stopProgressWatchdog();
+    backupSessionRef.current = session;
+    markProgress();
+    progressWatchdogRef.current = setInterval(() => {
+      if (relayStartedRef.current || userCancelledRef.current) return;
+      if (stateRef.current === 'completed' || stateRef.current === 'failed') return;
+      if (
+        shouldSwitchToBackup({
+          state: stateRef.current,
+          backupAllowed: readSettings().allowRelayFallback,
+          backupStarted: relayStartedRef.current,
+          userCancelled: userCancelledRef.current,
+          lastProgressAt: lastProgressRef.current,
+          now: Date.now()
+        })
+      ) {
+        requestBackup(session);
+      }
+    }, 2_000);
+  }
+
+  function scheduleBackupAfterDisconnect(session: { code: string; token: string }) {
+    if (disconnectTimerRef.current || relayStartedRef.current) return;
+    disconnectTimerRef.current = setTimeout(() => {
+      disconnectTimerRef.current = null;
+      if (!relayStartedRef.current && !userCancelledRef.current && stateRef.current !== 'completed') {
+        requestBackup(session);
+      }
+    }, DISCONNECT_GRACE_MS);
+  }
 
   const totalBytes = useMemo(() => incoming.reduce((sum, file) => sum + file.size, 0), [incoming]);
   const totalProgress = totalBytes ? Math.min(100, (totalReceived / totalBytes) * 100) : 0;
@@ -406,6 +495,7 @@ export default function ReceiveFlow() {
 
   function cleanupConnection(releaseClaim = false) {
     cancelledRef.current = true;
+    stopProgressWatchdog();
     if (releaseClaim) relayWatcherActiveRef.current = false;
     if (connectionTimeoutRef.current) clearTimeout(connectionTimeoutRef.current);
     connectionTimeoutRef.current = null;
@@ -562,6 +652,7 @@ export default function ReceiveFlow() {
     setState('connecting');
     setPeerStatus('Connecting...');
     startRelayWatcher(session);
+    startProgressWatchdog(session);
 
     try {
       if (!workerBridgeRef.current) workerBridgeRef.current = new TransferWorkerBridge();
@@ -570,12 +661,12 @@ export default function ReceiveFlow() {
 
       const relayAllowed = readSettings().allowRelayFallback;
       connectionTimeoutRef.current = setTimeout(() => {
-        if (directConnectedRef.current || relayStartedRef.current || userCancelledRef.current) return;
-        if (stateRef.current !== 'connecting' && stateRef.current !== 'joining') return;
+        if (relayStartedRef.current || userCancelledRef.current) return;
+        if (stateRef.current !== 'connecting' && stateRef.current !== 'joining' && stateRef.current !== 'transferring') return;
         if (relayAllowed) {
-          // Sender switches to the encrypted relay; watcher picks it up.
-          setPeerStatus('Connecting...');
-          relayDeadlineRef.current = Date.now() + 60_000;
+          // Ask the sender to switch; watcher picks the offer up. Even if
+          // channels opened, silence by now means the direct path is dead.
+          requestBackup(session);
         } else {
           cleanupConnection(true);
           updateState('failed');
@@ -605,14 +696,19 @@ export default function ReceiveFlow() {
           iceRestartTimerRef.current = null;
         }
         if (pc.iceConnectionState === 'disconnected') {
-          setPeerStatus('Network interrupted — reconnecting...');
+          setPeerStatus('Reconnecting...');
+          scheduleBackupAfterDisconnect(session);
           iceRestartTimerRef.current = setTimeout(() => {
             if (pcRef.current === pc && (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed')) {
               pc.restartIce();
             }
           }, 2_000);
         } else if (pc.iceConnectionState === 'failed') {
+          scheduleBackupAfterDisconnect(session);
           pc.restartIce();
+        } else if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+          if (disconnectTimerRef.current) clearTimeout(disconnectTimerRef.current);
+          disconnectTimerRef.current = null;
         }
       };
 
@@ -643,12 +739,15 @@ export default function ReceiveFlow() {
         }
         if (pc.connectionState === 'disconnected') {
           setPeerStatus('Reconnecting...');
+          scheduleBackupAfterDisconnect(session);
+        }
+        if (pc.connectionState === 'closed') {
+          requestBackup(session);
         }
         if (pc.connectionState === 'failed') {
           if (relayStartedRef.current || userCancelledRef.current || stateRef.current === 'completed') return;
           if (readSettings().allowRelayFallback) {
-            setPeerStatus('Network changed — reconnecting...');
-            if (!relayDeadlineRef.current) relayDeadlineRef.current = Date.now() + 60_000;
+            requestBackup(session);
           } else if (!cancelledRef.current) {
             cleanupConnection(false);
             setState('failed');
@@ -669,11 +768,8 @@ export default function ReceiveFlow() {
         { code: session.code, role: 'receiver', token: session.token },
         (message) => handleSignal(message, session),
         (pollError) => {
-          if (
-            !cancelledRef.current &&
-            (stateRef.current === 'joining' || stateRef.current === 'connecting')
-          ) {
-            setError('Connection interrupted. Please try again.');
+          if (!cancelledRef.current && !relayStartedRef.current) {
+            setPeerStatus('Reconnecting...');
           }
         }
       );
@@ -698,6 +794,9 @@ export default function ReceiveFlow() {
     relayStartedRef.current = false;
     directConnectedRef.current = false;
     relayDeadlineRef.current = 0;
+    relayWatcherActiveRef.current = false;
+    lastBackupRequestRef.current = 0;
+    backupSessionRef.current = null;
     completedFileIdsRef.current = new Set();
     rtcInitiatedRef.current = false;
     setPairSaved(false);
@@ -805,11 +904,13 @@ export default function ReceiveFlow() {
             await acceptRelay(session, relay);
             break;
           }
+          if (!relay && relayDeadlineRef.current && !relayStartedRef.current) {
+            // Keep asking: the first request may have raced sender startup.
+            requestBackup(session);
+          }
           if (
             !relay &&
-            relayDeadlineRef.current &&
-            Date.now() > relayDeadlineRef.current &&
-            !directConnectedRef.current
+            backupWaitExpired(relayDeadlineRef.current, lastProgressRef.current, Date.now())
           ) {
             cleanupConnection(true);
             updateState('failed');
@@ -902,7 +1003,8 @@ export default function ReceiveFlow() {
       lastUiRef.current = performance.now();
 
       if (!workerBridgeRef.current) workerBridgeRef.current = new TransferWorkerBridge();
-      const receiverPair = await generateEcdhKeyPair();
+      if (!relayKeyPairRef.current) relayKeyPairRef.current = await generateEcdhKeyPair();
+      const receiverPair = relayKeyPairRef.current;
       const senderPub = await importEcdhPublicKey(relay.senderPublicKey);
       const aesKey = await deriveSessionAesKey(
         receiverPair.privateKey,
@@ -951,6 +1053,7 @@ export default function ReceiveFlow() {
       );
 
       // Relay wins: close direct paths so pieces are not processed twice.
+      stopProgressWatchdog();
       if (connectionTimeoutRef.current) clearTimeout(connectionTimeoutRef.current);
       stopPollRef.current?.();
       stopPollRef.current = null;
@@ -969,10 +1072,26 @@ export default function ReceiveFlow() {
       setActiveStreams(1);
       updateState('transferring');
       setPeerStatus('Connected — receiving...');
-      await runRelayReceive(session);
+      await runRelayReceive(session, resumeNextSeq(relay.ackedSeq));
     } catch (cause) {
       if (userCancelledRef.current || stateRef.current === 'completed') return;
       relayStartedRef.current = false;
+      // Retryable: restart the watcher so the same offer is re-accepted
+      // (same key pair, resume from acknowledged sequence) instead of a
+      // terminal error with a dead watcher. Bounded by the offer deadline.
+      if (!relayDeadlineRef.current) {
+        relayDeadlineRef.current = Date.now() + BACKUP_OFFER_WAIT_MS;
+      }
+      if (Date.now() <= relayDeadlineRef.current && readSettings().allowRelayFallback) {
+        setPeerStatus('Reconnecting...');
+        relayWatcherActiveRef.current = false;
+        await sleep(1_500);
+        if (!userCancelledRef.current && (stateRef.current as string) !== 'completed') {
+          startRelayWatcher(session);
+          startProgressWatchdog(session);
+        }
+        return;
+      }
       failIncomingTransfer(
         null,
         null,
@@ -1053,10 +1172,12 @@ export default function ReceiveFlow() {
     }
   }
 
-  async function runRelayReceive(session: { code: string; token: string }) {
+  async function runRelayReceive(session: { code: string; token: string }, startSeq = 0) {
     const credentials = relayCredentials(session);
     const isCancelled = () => userCancelledRef.current;
-    let nextSeq = 0;
+    // Resume after the last acknowledged piece; restarting at 0 would
+    // stall forever on already-deleted pieces.
+    let nextSeq = startSeq;
     for (;;) {
       if (isCancelled()) return;
       const result = await withRelayRetry(
@@ -1070,6 +1191,7 @@ export default function ReceiveFlow() {
       if (!relay) throw new Error('This transfer code has expired. Please create a new transfer.');
       if (relay.status === 'cancelled') throw new Error('Sender cancelled the transfer.');
       const items = result.items || [];
+      if (items.length > 0) markProgress();
       if (items.length === 0) {
         await sleep(500);
         continue;
@@ -1141,7 +1263,8 @@ export default function ReceiveFlow() {
       if (relayStartedRef.current) return;
       readySent = true;
       directConnectedRef.current = true;
-      if (connectionTimeoutRef.current) clearTimeout(connectionTimeoutRef.current);
+      // Do not clear the deadline or mark progress: open-but-silent
+      // channels at 0 bytes must still fall through to the backup path.
       if (stopPollRef.current) {
         stopPollRef.current();
         stopPollRef.current = null;
@@ -1158,9 +1281,8 @@ export default function ReceiveFlow() {
 
     const handleClose = () => {
       if (stateRef.current === 'completed' || userCancelledRef.current || relayStartedRef.current) return;
-      if (readSettings().allowRelayFallback && (stateRef.current === 'transferring' || stateRef.current === 'connecting' || stateRef.current === 'waiting-for-sender-approval')) {
-        setPeerStatus('Network changed — reconnecting...');
-        if (!relayDeadlineRef.current) relayDeadlineRef.current = Date.now() + 60_000;
+      if (readSettings().allowRelayFallback && stateRef.current !== 'failed') {
+        requestBackup();
         return;
       }
       if (!cancelledRef.current) {
@@ -1172,9 +1294,8 @@ export default function ReceiveFlow() {
 
     const handleError = () => {
       if (stateRef.current === 'completed' || userCancelledRef.current || relayStartedRef.current) return;
-      if (readSettings().allowRelayFallback && (stateRef.current === 'transferring' || stateRef.current === 'connecting')) {
-        setPeerStatus('Network changed — reconnecting...');
-        if (!relayDeadlineRef.current) relayDeadlineRef.current = Date.now() + 60_000;
+      if (readSettings().allowRelayFallback && stateRef.current !== 'failed') {
+        requestBackup();
         return;
       }
       if (!cancelledRef.current) {
@@ -1196,6 +1317,7 @@ export default function ReceiveFlow() {
 
   async function handleControlMessage(controlChannel: RTCDataChannel, dataChannel: RTCDataChannel, raw: string) {
     if (raw.length > 100_000) return;
+    markProgress();
     try {
       const message = JSON.parse(raw) as {
         kind?: string;
@@ -1535,6 +1657,7 @@ export default function ReceiveFlow() {
     if (stateRef.current !== 'transferring') return Promise.resolve();
 
     const task = writeChainRef.current.then(async () => {
+      markProgress();
       let fileIndex = 0;
       let rawOffset: number | undefined;
       let rawBuffer = buffer;
@@ -1643,9 +1766,21 @@ export default function ReceiveFlow() {
 
   function failIncomingTransfer(controlChannel: RTCDataChannel | null, dataChannel: RTCDataChannel | null, cause: Error) {
     if (userCancelledRef.current || stateRef.current === 'failed' || stateRef.current === 'completed') return;
+    // Backup first: a direct-path failure is not terminal while the backup
+    // connection can still complete the transfer. Do not send error/cancel
+    // to the sender (that poisoned it into a terminal state) and do not
+    // kill the watcher.
+    if (
+      !relayStartedRef.current &&
+      readSettings().allowRelayFallback &&
+      backupSessionRef.current &&
+      (!relayDeadlineRef.current || Date.now() <= relayDeadlineRef.current)
+    ) {
+      requestBackup();
+      return;
+    }
     if (controlChannel) {
       sendControl(controlChannel, { kind: 'error', message: cause.message });
-      sendControl(controlChannel, { kind: 'cancel' });
     }
     if (relayStartedRef.current) {
       const sessionKey = sessionIdRef.current || code;

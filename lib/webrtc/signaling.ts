@@ -322,7 +322,7 @@ export function startSignalSubscription(
             if (
               typeof message.id !== 'string' ||
               typeof message.seq !== 'number' ||
-              !['offer', 'answer', 'ice', 'parallel-offer', 'parallel-answer', 'parallel-ice'].includes(message.type)
+              !['offer', 'answer', 'ice', 'parallel-offer', 'parallel-answer', 'parallel-ice', 'relay-request'].includes(message.type)
             ) {
               throw new Error('Realtime signal stream sent an invalid message.');
             }

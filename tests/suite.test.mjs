@@ -990,3 +990,64 @@ test('visible frontend copy contains no backend or connection internals', async 
   const badge = await readFile(new URL('../components/ConnectionPathBadge.tsx', import.meta.url), 'utf8');
   assert.ok(badge.includes('return null'), 'connection badge must not render route/crypto chips');
 });
+
+// Test 49: stalled direct path (channels open, 0 bytes) switches to backup
+test('fallback policy triggers on progress stall regardless of channel-open state', async () => {
+  const policy = await import('../lib/client/fallbackPolicy.ts');
+  const now = 1_000_000;
+  // Open-but-silent: last progress was the handshake 25s ago, transferring.
+  assert.equal(policy.shouldSwitchToBackup({
+    state: 'transferring', backupAllowed: true, backupStarted: false,
+    userCancelled: false, lastProgressAt: now - 25_000, now
+  }), true);
+  // Still connecting with no progress at all since approve/join.
+  assert.equal(policy.shouldSwitchToBackup({
+    state: 'connecting', backupAllowed: true, backupStarted: false,
+    userCancelled: false, lastProgressAt: now - policy.PROGRESS_STALL_MS, now
+  }), true);
+  // Healthy flow: recent bytes/acks must not switch.
+  assert.equal(policy.shouldSwitchToBackup({
+    state: 'transferring', backupAllowed: true, backupStarted: false,
+    userCancelled: false, lastProgressAt: now - 2_000, now
+  }), false);
+  // Completed / cancelled / backup-off / already-on-backup never switch.
+  for (const patch of [
+    { state: 'completed' }, { userCancelled: true },
+    { backupAllowed: false }, { backupStarted: true }, { state: 'idle' }
+  ]) {
+    assert.equal(policy.shouldSwitchToBackup({
+      state: 'transferring', backupAllowed: true, backupStarted: false,
+      userCancelled: false, lastProgressAt: now - 60_000, now, ...patch
+    }), false, JSON.stringify(patch));
+  }
+  // Backup-offer wait expires even if a direct channel had opened earlier
+  // (no progress since), but not while progress is recent.
+  assert.equal(policy.backupWaitExpired(now - 1_000, now - 60_000, now), true);
+  assert.equal(policy.backupWaitExpired(now - 1_000, now - 1_000, now), false);
+  assert.equal(policy.backupWaitExpired(now + 60_000, now - 60_000, now), false);
+  assert.equal(policy.backupWaitExpired(0, now - 60_000, now), false);
+  // Resumed backup receiver continues after last acknowledged piece.
+  assert.equal(policy.resumeNextSeq(-1), 0);
+  assert.equal(policy.resumeNextSeq(4), 5);
+  assert.equal(policy.resumeNextSeq(undefined), 0);
+});
+
+// Test 50: backup-request signal + watcher/watchdog wiring is present
+test('receiver can request backup and sender honours it; watcher survives direct failure', async () => {
+  const types = await readFile(new URL('../lib/types.ts', import.meta.url), 'utf8');
+  const signalRoute = await readFile(new URL('../app/api/signal/route.ts', import.meta.url), 'utf8');
+  const signaling = await readFile(new URL('../lib/webrtc/signaling.ts', import.meta.url), 'utf8');
+  for (const src of [types, signalRoute, signaling]) assert.ok(src.includes('relay-request'));
+  const send = await readFile(new URL('../components/SendFlow.tsx', import.meta.url), 'utf8');
+  const receive = await readFile(new URL('../components/ReceiveFlow.tsx', import.meta.url), 'utf8');
+  assert.ok(send.includes("message.type === 'relay-request'"));
+  assert.ok(send.includes('startProgressWatchdog'));
+  assert.ok(receive.includes('startProgressWatchdog'));
+  assert.ok(receive.includes('requestBackup'));
+  // Channel-open must not clear the connection deadline on either side.
+  assert.ok(!/directConnectedRef\.current = true;\s*\n\s*if \(connectionTimeoutRef\.current\) clearTimeout/.test(send));
+  assert.ok(!/directConnectedRef\.current = true;\s*\n\s*if \(connectionTimeoutRef\.current\) clearTimeout/.test(receive));
+  // Receiver failure must not poison sender with a cancel.
+  const failBody = receive.slice(receive.indexOf('function failIncomingTransfer'));
+  assert.ok(!failBody.slice(0, 900).includes("kind: 'cancel'"));
+});

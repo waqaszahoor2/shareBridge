@@ -9,7 +9,7 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
-const allowedTypes = new Set<SignalType>(['offer', 'answer', 'ice', 'parallel-offer', 'parallel-answer', 'parallel-ice']);
+const allowedTypes = new Set<SignalType>(['offer', 'answer', 'ice', 'parallel-offer', 'parallel-answer', 'parallel-ice', 'relay-request']);
 
 type SignalBody = {
   action?: 'send' | 'poll';

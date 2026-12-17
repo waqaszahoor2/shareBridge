@@ -1,6 +1,6 @@
 export type PeerRole = 'sender' | 'receiver';
 
-export type SignalType = 'offer' | 'answer' | 'ice' | 'parallel-offer' | 'parallel-answer' | 'parallel-ice';
+export type SignalType = 'offer' | 'answer' | 'ice' | 'parallel-offer' | 'parallel-answer' | 'parallel-ice' | 'relay-request';
 
 export type SignalMessage = {
   id: string;
