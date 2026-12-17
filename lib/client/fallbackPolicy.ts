@@ -99,3 +99,39 @@ export function backupWaitExpired(
 export function resumeNextSeq(ackedSeq: number | null | undefined): number {
   return (typeof ackedSeq === 'number' && Number.isSafeInteger(ackedSeq) ? ackedSeq : -1) + 1;
 }
+
+/** Minimum time backup retries must run before any terminal error shows. */
+export const TERMINAL_ERROR_MIN_MS = 90_000;
+
+/**
+ * Backup-first: once approved, the encrypted backup starts immediately in
+ * parallel with the direct attempt. Direct is an optimisation, never a
+ * gate: a stalled/blocked direct path must not delay or kill completion.
+ */
+export function shouldStartBackupImmediately(input: {
+  backupAllowed: boolean;
+  approved: boolean;
+  backupStarted: boolean;
+  userCancelled: boolean;
+  completed: boolean;
+}): boolean {
+  return input.backupAllowed && input.approved && !input.backupStarted &&
+    !input.userCancelled && !input.completed;
+}
+
+/**
+ * Terminal "Interrupted" may only show after backup retries are exhausted
+ * (>= TERMINAL_ERROR_MIN_MS of trying). A direct-path failure at ~15s,
+ * while the backup is untried or still running, is never terminal.
+ */
+export function canShowTerminalError(input: {
+  backupAllowed: boolean;
+  backupStartedAt: number;
+  now: number;
+  backupExhausted?: boolean;
+}): boolean {
+  if (!input.backupAllowed) return true;
+  if (input.backupExhausted) return true;
+  if (!input.backupStartedAt) return false;
+  return input.now - input.backupStartedAt >= TERMINAL_ERROR_MIN_MS;
+}

@@ -1051,3 +1051,44 @@ test('receiver can request backup and sender honours it; watcher survives direct
   const failBody = receive.slice(receive.indexOf('function failIncomingTransfer'));
   assert.ok(!failBody.slice(0, 900).includes("kind: 'cancel'"));
 });
+
+// Test 51: backup-first parallel + terminal error gating
+test('backup starts immediately in parallel; terminal error only after 90s backup retries', async () => {
+  const policy = await import('../lib/client/fallbackPolicy.ts');
+  const now = 2_000_000;
+  assert.equal(policy.shouldStartBackupImmediately({
+    backupAllowed: true, approved: true, backupStarted: false,
+    userCancelled: false, completed: false
+  }), true);
+  for (const patch of [{ backupAllowed: false }, { approved: false }, { backupStarted: true }, { userCancelled: true }, { completed: true }]) {
+    assert.equal(policy.shouldStartBackupImmediately({
+      backupAllowed: true, approved: true, backupStarted: false,
+      userCancelled: false, completed: false, ...patch
+    }), false, JSON.stringify(patch));
+  }
+  // ~17s direct failure while backup running: never terminal.
+  assert.equal(policy.canShowTerminalError({ backupAllowed: true, backupStartedAt: now - 17_000, now }), false);
+  assert.equal(policy.canShowTerminalError({ backupAllowed: true, backupStartedAt: 0, now }), false);
+  assert.equal(policy.canShowTerminalError({ backupAllowed: true, backupStartedAt: now - 89_999, now }), false);
+  assert.equal(policy.canShowTerminalError({ backupAllowed: true, backupStartedAt: now - 90_000, now }), true);
+  assert.equal(policy.canShowTerminalError({ backupAllowed: false, backupStartedAt: now, now }), true);
+
+  const send = await readFile(new URL('../components/SendFlow.tsx', import.meta.url), 'utf8');
+  const receive = await readFile(new URL('../components/ReceiveFlow.tsx', import.meta.url), 'utf8');
+  // Sender starts backup right after approval, in parallel (no direct teardown).
+  assert.ok(send.includes("startRelayFallback('Backup started in parallel', { parallel: true })"));
+  assert.ok(send.includes('relayWorkerBridgeRef'));
+  // Root-cause regression: direct send failure while backup runs must not
+  // fall through to cleanupConnection/failed.
+  const directCatch = send.slice(send.indexOf('Direct path lost/failed'));
+  assert.ok(directCatch.indexOf('return;') < directCatch.indexOf("setState('failed')"));
+  // Receiver accepts backup without closing direct, separate worker, and
+  // sendReady must not clobber transferring state or stop signaling.
+  assert.ok(receive.includes('relayWorkerBridgeRef'));
+  assert.ok(receive.includes('Parallel race: backup accepted even if direct channels opened'));
+  assert.ok(!receive.includes("if (stopPollRef.current) {\n        stopPollRef.current();"));
+  assert.ok(receive.includes("stateRef.current !== 'transferring'"));
+  // Receiver failure path is gated by the 90s terminal rule.
+  const failBody = receive.slice(receive.indexOf('function failIncomingTransfer'));
+  assert.ok(failBody.slice(0, 1200).includes('canShowTerminalError'));
+});

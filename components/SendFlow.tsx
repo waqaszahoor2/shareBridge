@@ -24,7 +24,9 @@ import {
 } from '@/lib/webrtc/peerConnection';
 import { sendControl } from '@/lib/webrtc/dataChannel';
 import {
+  canShowTerminalError,
   DISCONNECT_GRACE_MS,
+  shouldStartBackupImmediately,
   shouldSwitchToBackup
 } from '@/lib/client/fallbackPolicy';
 import { isCompressibleFile, MULTI_PC_THRESHOLD_BYTES } from '@/lib/webrtc/chunkTransfer';
@@ -154,6 +156,12 @@ export default function SendFlow() {
   const progressWatchdogRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const disconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const relayAcceptedRef = useRef(false);
+  // Backup-first parallel race: first verified completion wins.
+  const completedRef = useRef(false);
+  const backupStartedAtRef = useRef(0);
+  // Separate crypto worker for the backup path: sharing one worker meant
+  // direct-path cleanup/key changes killed the backup mid-transfer.
+  const relayWorkerBridgeRef = useRef<TransferWorkerBridge | null>(null);
 
   function markProgress() {
     lastProgressRef.current = Date.now();
@@ -394,6 +402,10 @@ export default function SendFlow() {
     try { pcRef.current?.close(); } catch {}
     workerBridgeRef.current?.dispose();
     workerBridgeRef.current = null;
+    if (!relayStartedRef.current || completedRef.current) {
+      relayWorkerBridgeRef.current?.dispose();
+      relayWorkerBridgeRef.current = null;
+    }
     channelRef.current = null;
     controlChannelRef.current = null;
     pcRef.current = null;
@@ -537,6 +549,9 @@ export default function SendFlow() {
     cancelledRef.current = false;
     userCancelledRef.current = false;
     relayStartedRef.current = false;
+    completedRef.current = false;
+    backupStartedAtRef.current = 0;
+    relayAcceptedRef.current = false;
     directConnectedRef.current = false;
     sessionAlreadyApprovedRef.current = false;
     manifestSentRef.current = false;
@@ -674,6 +689,18 @@ export default function SendFlow() {
       setState('connecting');
       setPeerStatus('Connecting...');
 
+      // Backup-first: start the encrypted backup NOW, in parallel with
+      // the direct attempt below. Direct success is a bonus, never a gate.
+      if (shouldStartBackupImmediately({
+        backupAllowed: readSettings().allowRelayFallback,
+        approved: true,
+        backupStarted: relayStartedRef.current,
+        userCancelled: userCancelledRef.current,
+        completed: completedRef.current
+      })) {
+        void startRelayFallback('Backup started in parallel', { parallel: true });
+      }
+
       const workerBridge = new TransferWorkerBridge();
       workerBridgeRef.current = workerBridge;
 
@@ -711,10 +738,9 @@ export default function SendFlow() {
           token: sessionTokenRef.current,
           type: 'ice',
           payload: event.candidate.toJSON()
-        }).catch((cause) => {
-          if (cancelledRef.current) return;
-          setError('Could not connect. Please try again.');
-          setErrorReasons(['Check your internet connection and try again.']);
+        }).catch(() => {
+          // Transient: backup path is already running in parallel.
+          if (!cancelledRef.current && !completedRef.current) setPeerStatus('Connecting...');
         });
       };
 
@@ -914,10 +940,16 @@ export default function SendFlow() {
       }
     } catch (cause) {
       setIsApproving(false);
+      if (completedRef.current || userCancelledRef.current) return;
+      if (readSettings().allowRelayFallback) {
+        // Direct setup failed, but the parallel backup must keep going.
+        setPeerStatus('Connecting...');
+        if (!relayStartedRef.current) void startRelayFallback('Direct setup failed', { parallel: true });
+        return;
+      }
       if (!cancelledRef.current) {
         cleanupConnection();
         setState('failed');
-        const err = cause instanceof Error ? cause : new Error('Receiver approval failed.');
         setError('Could not start the transfer. Please try again.');
         setErrorReasons(['Check your internet connection and try again.']);
       }
@@ -930,57 +962,71 @@ export default function SendFlow() {
    * File pieces stay AES-256-GCM encrypted end to end; the server stores
    * only ciphertext, deleted as the receiver acknowledges each piece.
    */
-  async function startRelayFallback(reason: string) {
-    if (relayStartedRef.current || userCancelledRef.current) return;
+  async function startRelayFallback(reason: string, options?: { parallel?: boolean }) {
+    if (relayStartedRef.current || userCancelledRef.current || completedRef.current) return;
     if (stateRef.current === 'completed') return;
     relayStartedRef.current = true;
+    if (!backupStartedAtRef.current) backupStartedAtRef.current = Date.now();
     cancelledRef.current = false;
-    stopProgressWatchdog();
-    if (connectionTimeoutRef.current) clearTimeout(connectionTimeoutRef.current);
-    stopStatusPollRef.current?.();
-    stopStatusPollRef.current = null;
-    stopPollRef.current?.();
-    stopPollRef.current = null;
-    for (const stream of parallelStreamsRef.current) {
-      try { stream.channel.close(); } catch {}
-      try { stream.pc.close(); } catch {}
+    if (!options?.parallel) {
+      // Sequential switch (direct already dead): tear direct down. In
+      // parallel mode direct keeps racing; first completion wins and the
+      // loser is cancelled by the completion handler, never by an error.
+      stopProgressWatchdog();
+      if (connectionTimeoutRef.current) clearTimeout(connectionTimeoutRef.current);
+      stopStatusPollRef.current?.();
+      stopStatusPollRef.current = null;
+      stopPollRef.current?.();
+      stopPollRef.current = null;
+      for (const stream of parallelStreamsRef.current) {
+        try { stream.channel.close(); } catch {}
+        try { stream.pc.close(); } catch {}
+      }
+      parallelStreamsRef.current = [];
+      try { channelRef.current?.close(); } catch {}
+      try { controlChannelRef.current?.close(); } catch {}
+      try { pcRef.current?.close(); } catch {}
+      channelRef.current = null;
+      controlChannelRef.current = null;
+      pcRef.current = null;
+      setActiveStreams(1);
+      updateState('connecting');
     }
-    parallelStreamsRef.current = [];
-    try { channelRef.current?.close(); } catch {}
-    try { controlChannelRef.current?.close(); } catch {}
-    try { pcRef.current?.close(); } catch {}
-    channelRef.current = null;
-    controlChannelRef.current = null;
-    pcRef.current = null;
     setIceRoute('server-relay');
-    setActiveStreams(1);
-    updateState('connecting');
-    setPeerStatus('Connecting...');
-    console.info('[ShareBridge] Relay fallback:', reason);
-    try {
+    if (!completedRef.current) setPeerStatus('Connecting...');
+    console.info('[ShareBridge] Backup connection:', reason);
+    // Retry until the terminal-error deadline: a backup failure in the
+    // first seconds (offer raced approval/network change) is not final.
+    for (;;) {
       try {
         await runRelaySend();
-      } catch (firstCause) {
-        // One fresh attempt if the backup was never accepted (e.g. offer
-        // raced a network change). Re-offering with the same key is
-        // idempotent on the server. Never restart after acceptance, where
-        // sequence state could duplicate pieces.
-        if (userCancelledRef.current || relayAcceptedRef.current) throw firstCause;
+        return;
+      } catch (cause) {
+        if (userCancelledRef.current || completedRef.current) return;
+        const exhausted = canShowTerminalError({
+          backupAllowed: true,
+          backupStartedAt: backupStartedAtRef.current,
+          now: Date.now()
+        });
+        if (exhausted) {
+          relayStartedRef.current = false;
+          cleanupConnection();
+          updateState('failed');
+          setPeerStatus('Connection interrupted');
+          setError('Connection interrupted. Please try again.');
+          setErrorReasons([
+            'Keep both devices online and try again',
+            'Check that the receiver still has the transfer open'
+          ]);
+          return;
+        }
+        // Re-offer with the same key is idempotent; if the receiver had
+        // accepted, its watcher re-accepts and resumes by acked sequence.
+        relayAcceptedRef.current = false;
         setPeerStatus('Reconnecting...');
-        await sleep(1_500);
-        await runRelaySend();
+        await sleep(2_000);
+        if (userCancelledRef.current || completedRef.current) return;
       }
-    } catch (cause) {
-      if (userCancelledRef.current) return;
-      relayStartedRef.current = false;
-      cleanupConnection();
-      updateState('failed');
-      setPeerStatus('Connection interrupted');
-      setError('Connection interrupted. Please try again.');
-      setErrorReasons([
-        'Keep both devices online and try again',
-        'Check that the receiver still has the transfer open'
-      ]);
     }
   }
 
@@ -991,9 +1037,9 @@ export default function SendFlow() {
       role: 'sender',
       token: sessionTokenRef.current
     };
-    const isCancelled = () => userCancelledRef.current;
-    if (!workerBridgeRef.current) workerBridgeRef.current = new TransferWorkerBridge();
-    const workerBridge = workerBridgeRef.current;
+    const isCancelled = () => userCancelledRef.current || completedRef.current;
+    if (!relayWorkerBridgeRef.current) relayWorkerBridgeRef.current = new TransferWorkerBridge();
+    const workerBridge = relayWorkerBridgeRef.current;
 
     if (!ecdhPairRef.current) {
       ecdhPairRef.current = await generateEcdhKeyPair();
@@ -1069,8 +1115,10 @@ export default function SendFlow() {
     setPeerStatus('Connected — sending...');
     transferStartedAtRef.current = Date.now();
 
-    let seq = 0;
     let ackedSeq = relay.ackedSeq ?? -1;
+    // Resume after acknowledged pieces on a re-offer instead of replaying
+    // sequence 0 over already-deleted items.
+    let seq = ackedSeq + 1;
     let chunkSize = RELAY_INITIAL_CHUNK_BYTES;
     const filesToSend = streamAsZip
       ? [{ file: new File([], manifestFiles[0].name, { type: 'application/zip' }), meta: manifestFiles[0] }]
@@ -1233,6 +1281,12 @@ export default function SendFlow() {
       }
     }
 
+    if (completedRef.current) return;
+    completedRef.current = true;
+    // Backup won: cancel the direct loser cleanly.
+    try { channelRef.current?.close(); } catch {}
+    try { controlChannelRef.current?.close(); } catch {}
+    try { pcRef.current?.close(); } catch {}
     recordTransferHistory('sent', manifestFiles, Date.now() - transferStartedAtRef.current);
     updateState('completed');
     setPeerStatus('Transfer complete');
@@ -1323,9 +1377,14 @@ export default function SendFlow() {
           sessionId: sessionIdRef.current || code,
           files: manifestFiles
         })) {
-          cleanupConnection();
-          updateState('failed');
-          setError('Could not send the approved file list to the receiver.');
+          if (readSettings().allowRelayFallback && !completedRef.current) {
+            setPeerStatus('Connecting...');
+            if (!relayStartedRef.current) void startRelayFallback('Direct manifest failed', { parallel: true });
+          } else {
+            cleanupConnection();
+            updateState('failed');
+            setError('Could not send the approved file list to the receiver.');
+          }
         }
         return;
       }
@@ -1336,7 +1395,7 @@ export default function SendFlow() {
       }
 
       if (message.kind === 'manifest-ready') {
-        if (relayStartedRef.current) return;
+        if (completedRef.current) return;
         if (message.resumeOffsets) {
           Object.assign(resumeOffsetsRef.current, message.resumeOffsets);
         }
@@ -1347,8 +1406,9 @@ export default function SendFlow() {
       if (message.kind === 'error') {
         // A receiver-side hiccup must not poison the sender into a terminal
         // state: resume through the backup connection instead.
-        if (!relayStartedRef.current && readSettings().allowRelayFallback) {
-          void startRelayFallback('Receiver reported a problem');
+        if (readSettings().allowRelayFallback && !completedRef.current) {
+          setPeerStatus('Connecting...');
+          if (!relayStartedRef.current) void startRelayFallback('Receiver reported a problem', { parallel: true });
           return;
         }
         cancelledRef.current = true;
@@ -1454,6 +1514,16 @@ export default function SendFlow() {
         }
       });
 
+      if (completedRef.current) return;
+      completedRef.current = true;
+      // Direct won: cancel the parallel backup so it cannot duplicate.
+      const relaySessionKey = sessionIdRef.current || code;
+      if (relayStartedRef.current && relaySessionKey && sessionTokenRef.current) {
+        void relayRequest(
+          { code: relaySessionKey, role: 'sender', token: sessionTokenRef.current },
+          'cancel'
+        ).catch(() => undefined);
+      }
       recordTransferHistory(
         'sent',
         manifestFiles,
@@ -1471,11 +1541,17 @@ export default function SendFlow() {
       }).catch(() => undefined);
       setToast({ id: Date.now().toString(), type: 'success', text: 'All files sent successfully.' });
     } catch (cause) {
-      if (!userCancelledRef.current && !relayStartedRef.current && readSettings().allowRelayFallback) {
-        // Mid-transfer network change / channel failure: resume through the
-        // encrypted relay from the receiver's acknowledged offsets.
-        sendingRef.current = false;
-        void startRelayFallback(cause instanceof Error ? cause.message : 'Transfer failed');
+      sendingRef.current = false;
+      if (completedRef.current || userCancelledRef.current) return;
+      if (readSettings().allowRelayFallback) {
+        // Direct path lost/failed. The parallel backup is already running
+        // (or starts now); this must NEVER become a terminal error and
+        // must never cleanupConnection(), which disposed the shared
+        // crypto worker and killed the backup at ~17s in live tests.
+        setPeerStatus('Connecting...');
+        if (!relayStartedRef.current) {
+          void startRelayFallback(cause instanceof Error ? cause.message : 'Transfer failed');
+        }
         return;
       }
       if (!cancelledRef.current) {
