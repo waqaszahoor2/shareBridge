@@ -1236,7 +1236,7 @@ test('receiver progress: percentage, speed window, decay, formatting, wiring', a
   }
   assert.ok(card.includes('{percent.toFixed(1)}%'));
   assert.ok(card.includes('{formatSpeed(speed)}'));
-  assert.ok(card.includes('Time remaining'));
+  assert.ok(card.includes("t('timeRemaining')"));
 });
 
 // Test 55: Relay throughput — batched parallel puts, piggybacked acks,
@@ -1454,7 +1454,8 @@ test('safety number is identical on both sides and changes with the keys', async
     assert.ok(text.includes('<SafetyNumber'), file);
   }
   const badge = await readFile(new URL('../components/SafetyNumber.tsx', import.meta.url), 'utf8');
-  assert.ok(badge.includes('Make sure this number matches on both devices.'));
+  assert.ok(badge.includes("t('safetyHint')"));
+  assert.ok(badge.includes('aria-label'));
 });
 
 // Test 59: audit round — public responses leak no deployment internals
@@ -1654,4 +1655,148 @@ test('security hardening: headers, no maps, no client console or secrets', async
     assert.ok(/raw\.length >|content-length|RELAY_MAX_BODY_BYTES/.test(text),
       `no body-size bound in ${file}`);
   }
+});
+
+// Test 63: global daily abuse/cost caps + honest 2 GB scale
+test('global daily caps, honest size limits, metadata minimisation', async () => {
+  const caps = await readFile(new URL('../lib/server/globalCaps.ts', import.meta.url), 'utf8');
+  assert.ok(caps.includes('SHAREBRIDGE_DAILY_SESSION_CAP'));
+  assert.ok(caps.includes('SHAREBRIDGE_DAILY_RELAY_BYTE_CAP'));
+  assert.ok(caps.includes('DEFAULT_DAILY_SESSION_CAP = 2_000'));
+  assert.ok(caps.includes('20 * 1024 * 1024 * 1024'));
+  assert.ok(caps.includes('withinGlobalCap'));
+  assert.ok(caps.includes('cap === 0')); // 0 = owner opt-out
+  assert.ok(caps.includes('Service is busy right now')); // generic, no quota leak
+  assert.ok(!/file\.name|token/.test(caps.split('GLOBAL_CAP_ERROR')[1] || ''));
+
+  const create = await readFile(new URL('../app/api/session/create/route.ts', import.meta.url), 'utf8');
+  assert.ok(create.includes('reserveDailySession()'));
+  assert.ok(create.includes('MAX_SINGLE_FILE_SIZE = 2 * 1024 * 1024 * 1024'));
+  assert.ok(create.includes('MAX_TOTAL_SIZE = 2 * 1024 * 1024 * 1024'));
+  assert.ok(!create.includes('50 GB') && !create.includes('100 GB'));
+  // extension is derivable from the name and no longer stored server-side
+  assert.ok(!create.includes('extension: String(f.extension'));
+  // per-IP limit kept alongside the global cap
+  assert.ok(create.includes("enforceRateLimit(request, 'create', 20)"));
+
+  const relayRoute = await readFile(new URL('../app/api/relay/route.ts', import.meta.url), 'utf8');
+  assert.ok(relayRoute.includes('reserveDailyRelayBytes(newBytes)'));
+  assert.ok(relayRoute.includes('GLOBAL_CAP_ERROR'));
+
+  const protocol = await import('../lib/relay/protocol.ts');
+  const big = [{ id: 'a', name: 'big.bin', size: 2 * 1024 * 1024 * 1024 + 1, type: 'application/octet-stream' }];
+  assert.equal(protocol.validateFileManifest(big), null);
+  const twoHalves = [
+    { id: 'a', name: 'a.bin', size: 1.5 * 1024 * 1024 * 1024, type: 'application/octet-stream' },
+    { id: 'b', name: 'b.bin', size: 1.5 * 1024 * 1024 * 1024, type: 'application/octet-stream' }
+  ];
+  assert.equal(protocol.validateFileManifest(twoHalves), null); // total ceiling
+  const okFile = [{ id: 'a', name: 'a.txt', size: 93, type: 'text/plain' }];
+  assert.ok(protocol.validateFileManifest(okFile));
+
+  const env = await readFile(new URL('../.env.example', import.meta.url), 'utf8');
+  assert.ok(env.includes('SHAREBRIDGE_DAILY_SESSION_CAP'));
+  assert.ok(env.includes('SHAREBRIDGE_DAILY_RELAY_BYTE_CAP'));
+});
+
+// Test 64: expiry countdown visible in waiting/active states, both sides
+test('expiry countdown formatting and wiring', async () => {
+  const { formatCountdown } = await import('../lib/client/countdown.ts');
+  assert.equal(formatCountdown(0), '00:00');
+  assert.equal(formatCountdown(61), '01:01');
+  assert.equal(formatCountdown(599), '09:59');
+  assert.equal(formatCountdown(3600), '1:00:00');
+  assert.equal(formatCountdown(6 * 3600 - 28), '5:59:32');
+  assert.equal(formatCountdown(-5), '00:00');
+
+  const send = await readFile(new URL('../components/SendFlow.tsx', import.meta.url), 'utf8');
+  const receive = await readFile(new URL('../components/ReceiveFlow.tsx', import.meta.url), 'utf8');
+  for (const text of [send, receive]) {
+    assert.ok(text.includes('<ExpiryCountdown expiresAt={expiresAt} />'));
+    assert.ok(text.includes("'waiting-for-sender-approval'"));
+    assert.ok(text.includes("'transferring'"));
+  }
+  assert.ok(receive.includes('session.expiresIn'));
+  const countdown = await readFile(new URL('../components/ExpiryCountdown.tsx', import.meta.url), 'utf8');
+  assert.ok(countdown.includes('role="timer"'));
+});
+
+// Test 65: privacy + terms pages linked in footer
+test('privacy and terms pages exist and are linked', async () => {
+  const privacy = await readFile(new URL('../app/privacy/page.tsx', import.meta.url), 'utf8');
+  assert.ok(privacy.includes('encrypted on the sending device'));
+  assert.ok(privacy.includes('file names'));
+  assert.ok(privacy.includes('6 hours'));
+  assert.ok(privacy.includes('only in'));
+  const terms = await readFile(new URL('../app/terms/page.tsx', import.meta.url), 'utf8');
+  assert.ok(terms.includes('2 GB'));
+  assert.ok(terms.includes('safety number'));
+  const layout = await readFile(new URL('../app/layout.tsx', import.meta.url), 'utf8');
+  assert.ok(layout.includes('href="/privacy"'));
+  assert.ok(layout.includes('href="/terms"'));
+});
+
+// Test 66: accessibility — live progress, safety number, code input labels
+test('accessibility live regions and labels', async () => {
+  const progress = await readFile(new URL('../components/TransferProgress.tsx', import.meta.url), 'utf8');
+  assert.ok(progress.includes('aria-live="polite"'));
+  assert.ok(progress.includes('role="progressbar"'));
+  assert.ok(progress.includes('srOnly'));
+  const status = await readFile(new URL('../components/ConnectionStatus.tsx', import.meta.url), 'utf8');
+  assert.ok(status.includes('role="status"'));
+  assert.ok(status.includes('aria-live="polite"'));
+  const safety = await readFile(new URL('../components/SafetyNumber.tsx', import.meta.url), 'utf8');
+  assert.ok(safety.includes('aria-label'));
+  assert.ok(safety.includes("split('').join(' ')")); // digits spoken one by one
+  const code = await readFile(new URL('../components/CodeInput.tsx', import.meta.url), 'utf8');
+  assert.ok(code.includes('aria-describedby="transferCodeHelp"'));
+  assert.ok(code.includes('aria-invalid'));
+  assert.ok(code.includes("t('transferCodeLabel')"));
+  const join = await readFile(new URL('../components/ReceiverJoin.tsx', import.meta.url), 'utf8');
+  assert.ok(join.includes('aria-expanded={showAdvancedInput}'));
+  assert.ok(join.includes('htmlFor="zkJoinInput"'));
+});
+
+// Test 67: Urdu / Roman Urdu core-flow language option
+test('i18n core strings complete in en/ur/roman with persistence', async () => {
+  const i18n = await import('../lib/client/i18n.ts');
+  const keys = Object.keys(i18n.STRINGS.en);
+  assert.ok(keys.length >= 50);
+  for (const lang of ['en', 'ur', 'roman']) {
+    assert.deepEqual(Object.keys(i18n.STRINGS[lang]).sort(), [...keys].sort(), lang);
+    for (const key of keys) assert.ok(i18n.STRINGS[lang][key].length > 0, `${lang}.${key}`);
+  }
+  assert.equal(i18n.translate('en', 'send'), 'Send');
+  assert.notEqual(i18n.translate('ur', 'send'), 'Send');
+  assert.notEqual(i18n.translate('roman', 'send'), 'Send');
+  assert.ok(i18n.isLanguage('ur') && i18n.isLanguage('roman') && !i18n.isLanguage('fr'));
+  const source = await readFile(new URL('../lib/client/i18n.ts', import.meta.url), 'utf8');
+  assert.ok(source.includes('sharebridge_language'));
+  assert.ok(source.includes("language === 'ur' ? 'rtl' : 'ltr'"));
+  const header = await readFile(new URL('../components/AppHeader.tsx', import.meta.url), 'utf8');
+  assert.ok(header.includes('<LanguageToggle />'));
+  for (const file of ['../components/SendFlow.tsx', '../components/ReceiveFlow.tsx',
+    '../components/ConnectionStatus.tsx', '../components/TransferProgress.tsx']) {
+    const text = await readFile(new URL(file, import.meta.url), 'utf8');
+    assert.ok(text.includes('useLanguage'), file);
+  }
+});
+
+// Test 68: privacy-respecting client error beacon + Dependabot
+test('client error beacon sends kind+page only; dependabot configured', async () => {
+  const beacon = await readFile(new URL('../lib/client/errorBeacon.ts', import.meta.url), 'utf8');
+  assert.ok(beacon.includes("'/api/client-error'"));
+  assert.ok(!/fileName|stack|message|code|token/.test(beacon.replace(/\/\*[\s\S]*?\*\//g, '')));
+  const route = await readFile(new URL('../app/api/client-error/route.ts', import.meta.url), 'utf8');
+  assert.ok(route.includes('ALLOWED_KINDS'));
+  assert.ok(route.includes('ALLOWED_PAGES'));
+  assert.ok(route.includes('isSameOrigin'));
+  assert.ok(route.includes('enforceRateLimit'));
+  assert.ok(route.includes('raw.length > 2_048'));
+  assert.ok(route.includes('pb:client-errors:'));
+  const layout = await readFile(new URL('../app/layout.tsx', import.meta.url), 'utf8');
+  assert.ok(layout.includes('<ClientErrorBeacon />'));
+  const dependabot = await readFile(new URL('../.github/dependabot.yml', import.meta.url), 'utf8');
+  assert.ok(dependabot.includes('package-ecosystem: npm'));
+  assert.ok(dependabot.includes('package-ecosystem: github-actions'));
 });

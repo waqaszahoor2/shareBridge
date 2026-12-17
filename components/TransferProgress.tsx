@@ -2,6 +2,7 @@
 
 import { formatBytes, formatSpeed, formatTime } from '@/lib/client/files';
 import type { IceRouteType } from '@/lib/types';
+import { useLanguage } from '@/lib/client/i18n';
 
 interface TransferProgressProps {
   progressPercentage: number;
@@ -27,6 +28,7 @@ export default function TransferProgress({
   // iceRoute/rttMs/activeStreams stay in the props type for callers, but
   // connection internals are deliberately not shown to users.
 }: TransferProgressProps) {
+  const { t } = useLanguage();
   const percent = Math.min(100, Math.max(0, progressPercentage));
 
   return (
@@ -35,8 +37,10 @@ export default function TransferProgress({
         <div className="progressTitle">
           <strong className="progressFileName">
             {currentFileName
-              ? `${direction === 'sending' ? 'Sending' : 'Receiving'}: ${currentFileName}`
-              : `${direction === 'sending' ? 'Sending' : 'Receiving'} files...`}
+              ? `${direction === 'sending' ? t('sending') : t('receiving')}: ${currentFileName}`
+              : direction === 'sending'
+                ? t('sendingFiles')
+                : t('receivingFiles')}
           </strong>
           <span className="mono progressPercent" data-testid="transfer-percent">
             {percent.toFixed(1)}%
@@ -48,29 +52,32 @@ export default function TransferProgress({
           aria-valuenow={Math.round(percent)}
           aria-valuemin={0}
           aria-valuemax={100}
-          aria-label="Transfer progress"
+          aria-label={t('transferProgress')}
         >
           <div className="progressBarFill" style={{ width: `${percent}%` }} />
         </div>
       </div>
 
+      <span className="srOnly" role="status" aria-live="polite" aria-atomic="true">
+        {`${t('transferProgress')} ${Math.round(percent)}%`}
+      </span>
       <div className="progressStatsGrid">
         <div className="statItem">
-          <span className="statLabel">Transferred</span>
+          <span className="statLabel">{t('transferred')}</span>
           <strong className="statValue mono" data-testid="transfer-bytes">
             {formatBytes(currentBytes)} / {formatBytes(totalBytes)}
           </strong>
         </div>
         <div className="statItem">
-          <span className="statLabel">Speed</span>
+          <span className="statLabel">{t('speed')}</span>
           <strong className="statValue mono" data-testid="transfer-speed">
             {formatSpeed(speed)}
           </strong>
         </div>
         <div className="statItem">
-          <span className="statLabel">Time remaining</span>
+          <span className="statLabel">{t('timeRemaining')}</span>
           <strong className="statValue mono" data-testid="transfer-eta">
-            {currentBytes < totalBytes && speed <= 0 ? 'Calculating…' : formatTime(eta)}
+            {currentBytes < totalBytes && speed <= 0 ? t('calculating') : formatTime(eta)}
           </strong>
         </div>
       </div>

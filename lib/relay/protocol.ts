@@ -87,7 +87,8 @@ export type RelayState = {
 };
 
 const MAX_FILES = 200;
-const MAX_SINGLE_FILE_SIZE = 50 * 1024 * 1024 * 1024;
+// Matches the session-create ceiling: 2 GB is the honest supported size.
+const MAX_SINGLE_FILE_SIZE = 2 * 1024 * 1024 * 1024;
 
 /**
  * Shared manifest validation used by the receiver (direct + relay) and by
@@ -97,6 +98,7 @@ export function validateFileManifest(files: unknown): FileMeta[] | null {
   if (!Array.isArray(files) || files.length === 0 || files.length > MAX_FILES) return null;
   const seen = new Set<string>();
   const out: FileMeta[] = [];
+  let totalSize = 0;
   for (const item of files) {
     const value = item as Partial<FileMeta> | null;
     if (
@@ -116,6 +118,8 @@ export function validateFileManifest(files: unknown): FileMeta[] | null {
       return null;
     }
     seen.add(value.id);
+    totalSize += value.size;
+    if (totalSize > MAX_SINGLE_FILE_SIZE) return null; // 2 GB total ceiling
     const rawFileSize =
       typeof value.rawFileSize === 'number' &&
       Number.isSafeInteger(value.rawFileSize) &&

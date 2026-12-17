@@ -37,6 +37,7 @@ import {
   BACKUP_REQUEST_REPEAT_MS,
   DISCONNECT_GRACE_MS,
   HEARTBEAT_MS,
+  OFFLINE_WAIT_CAP_MS,
   backupWaitExpired,
   canShowTerminalError,
   nextReconnectDelayMs,
@@ -96,6 +97,8 @@ import ReceiverJoin from './ReceiverJoin';
 import SafetyNumber from './SafetyNumber';
 import ToastNotification, { ToastMessage } from './ToastNotification';
 import TransferProgress from './TransferProgress';
+import ExpiryCountdown from './ExpiryCountdown';
+import { useLanguage } from '@/lib/client/i18n';
 import WorkflowSidebar from './WorkflowSidebar';
 
 type WriterLike = {
@@ -181,6 +184,7 @@ async function uniqueFileHandle(directory: DirectoryHandleLike, originalName: st
 }
 
 export default function ReceiveFlow() {
+  const { t } = useLanguage();
   const [code, setCode] = useState('');
   const [state, setState] = useState<TransferState>('idle');
   const [peerStatus, setPeerStatus] = useState('Not connected');
@@ -205,6 +209,7 @@ export default function ReceiveFlow() {
   const [pairSaved, setPairSaved] = useState(false);
   const [safetyNumber, setSafetyNumber] = useState('');
   const [supportsShare, setSupportsShare] = useState(false);
+  const [expiresAt, setExpiresAt] = useState(0);
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const parallelPcsRef = useRef<Record<number, { pc: RTCPeerConnection; channel: RTCDataChannel; pendingIce: RTCIceCandidateInit[] }>>({});
@@ -481,7 +486,12 @@ export default function ReceiveFlow() {
       const sessionKey = sessionIdRef.current || codeRef.current;
       if (!sessionKey || !resumeTokenRef.current || completedRef.current || userCancelledRef.current) return;
       try {
-        await getSessionStatus({ code: sessionKey, role: 'receiver', token: resumeTokenRef.current });
+        const statusResult = await getSessionStatus({ code: sessionKey, role: 'receiver', token: resumeTokenRef.current });
+        // Heartbeat keeps an approved session alive for the offline wait;
+        // before approval the join expiry stands.
+        if (['approved', 'signaling', 'connected', 'transferring'].includes(statusResult.status || '')) {
+          setExpiresAt(Date.now() + OFFLINE_WAIT_CAP_MS);
+        }
       } catch {
         if (!completedRef.current && stateRef.current === 'transferring') {
           setPeerStatus('Waiting for other device...');
@@ -946,6 +956,7 @@ export default function ReceiveFlow() {
       }
 
       const session = await joinTransferSession(joinPayload);
+      if (session.expiresIn) setExpiresAt(Date.now() + session.expiresIn * 1000);
       const sessionKey = session.discoveryHash || session.sessionId || session.code;
       sessionIdRef.current = sessionKey;
       setCode(session.code);
@@ -2141,6 +2152,7 @@ export default function ReceiveFlow() {
     setReceivedTexts({});
     setReceivedDownloads([]);
     setSafetyNumber('');
+    setExpiresAt(0);
     autoDownloadQueueRef.current?.reset();
     setTotalReceived(0);
     speedTrackerRef.current.reset(0, performance.now());
@@ -2177,18 +2189,24 @@ export default function ReceiveFlow() {
         <div className="flowHeader">
           <Link href="/" className="backLink">
             <IconArrowLeft />
-            <span>Back</span>
+            <span>{t('back')}</span>
           </Link>
-          <h1>Receive Files &amp; Text</h1>
-          <p className="subtitle">Enter the 6-digit code or open the receiver link.</p>
+          <h1>{t('receiveTitle')}</h1>
+          <p className="subtitle">{t('receiveSubtitle')}</p>
           <Link href="/send" className="button buttonGhost buttonSmall transferModeSwitch">
-            Send instead
+            {t('sendInstead')}
           </Link>
         </div>
 
         <ConnectionStatus state={state} peerStatus={peerStatus} />
 
         {safetyNumber && state !== 'idle' && <SafetyNumber value={safetyNumber} />}
+
+        {(state === 'joining' ||
+          state === 'waiting-for-sender-approval' ||
+          state === 'connecting' ||
+          state === 'preparing-storage' ||
+          state === 'transferring') && <ExpiryCountdown expiresAt={expiresAt} />}
 
         {error && (
           <ErrorMessage
@@ -2251,7 +2269,7 @@ export default function ReceiveFlow() {
             {incoming.length > 0 && <FileMetadata files={incoming} totalBytes={totalBytes} />}
             <div className="actionRow" style={{ justifyContent: 'center' }}>
               <button type="button" className="button buttonGhost" onClick={cancelTransfer}>
-                Cancel
+                {t('cancel')}
               </button>
             </div>
           </div>
@@ -2263,7 +2281,7 @@ export default function ReceiveFlow() {
             <FileMetadata files={incoming} totalBytes={totalBytes} />
             <div className="actionRow">
               <button type="button" className="button buttonGhost" onClick={cancelTransfer}>
-                Cancel Transfer
+                {t('cancelTransfer')}
               </button>
             </div>
           </div>

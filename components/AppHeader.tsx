@@ -24,6 +24,8 @@ import {
   IconSun
 } from './Icons';
 import TutorialModal from '@/components/TutorialModal';
+import LanguageToggle from '@/components/LanguageToggle';
+import { useLanguage } from '@/lib/client/i18n';
 
 export function BrandMark() {
   return (
@@ -38,6 +40,7 @@ export function BrandMark() {
 }
 
 export default function AppHeader() {
+  const { t } = useLanguage();
   const pathname = usePathname();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [dropdownOpen, setDropdownOpen] = useState(false);
@@ -112,7 +115,7 @@ export default function AppHeader() {
   const isLandingPage = pathname === '/';
   const isSendPage = pathname === '/send';
   const actionHref = isSendPage ? '/receive' : '/send';
-  const actionLabel = isSendPage ? 'Receive files' : 'Send files';
+  const actionLabel = isSendPage ? t('receiveFiles') : t('sendFiles');
 
   const themeLabels: Record<ThemeMode, { Icon: typeof IconSun; label: string }> = {
     light: { Icon: IconSun, label: 'Light' },
@@ -131,17 +134,18 @@ export default function AppHeader() {
           </Link>
 
           <nav className="headerNav desktopNav" aria-label="Primary navigation">
-            <Link href="/send" aria-current={pathname === '/send' ? 'page' : undefined}>Send</Link>
-            <Link href="/receive" aria-current={pathname === '/receive' ? 'page' : undefined}>Receive</Link>
-            <Link href="/history" aria-current={pathname === '/history' ? 'page' : undefined}>History</Link>
-            <Link href="/settings" aria-current={pathname === '/settings' ? 'page' : undefined}>Settings</Link>
+            <Link href="/send" aria-current={pathname === '/send' ? 'page' : undefined}>{t('send')}</Link>
+            <Link href="/receive" aria-current={pathname === '/receive' ? 'page' : undefined}>{t('receive')}</Link>
+            <Link href="/history" aria-current={pathname === '/history' ? 'page' : undefined}>{t('history')}</Link>
+            <Link href="/settings" aria-current={pathname === '/settings' ? 'page' : undefined}>{t('settings')}</Link>
             <button type="button" className="navHelpBtn" onClick={openTutorial}>
               <IconHelp />
-              <span>How to Use</span>
+              <span>{t('howToUse')}</span>
             </button>
           </nav>
 
           <div className="headerActions">
+            <LanguageToggle />
             <div className="themeDropdownWrapper" ref={dropdownRef}>
               <button
                 type="button"
@@ -196,13 +200,13 @@ export default function AppHeader() {
         {mobileMenuOpen && (
           <div className="mobileNavDrawer" role="dialog" aria-modal="true" aria-label="Mobile Navigation Menu">
             <nav className="mobileNavList">
-              <Link href="/send" onClick={closeMenu}>Send files</Link>
-              <Link href="/receive" onClick={closeMenu}>Receive files</Link>
-              <Link href="/history" onClick={closeMenu}>Transfer history</Link>
-              <Link href="/settings" onClick={closeMenu}>Settings</Link>
+              <Link href="/send" onClick={closeMenu}>{t('sendFiles')}</Link>
+              <Link href="/receive" onClick={closeMenu}>{t('receiveFiles')}</Link>
+              <Link href="/history" onClick={closeMenu}>{t('history')}</Link>
+              <Link href="/settings" onClick={closeMenu}>{t('settings')}</Link>
               <button type="button" className="mobileHelpBtn" onClick={openTutorial}>
                 <IconHelp />
-                <span>How to Use</span>
+                <span>{t('howToUse')}</span>
               </button>
 
               <div className="mobileThemeDropdownRow">
@@ -239,16 +243,16 @@ export default function AppHeader() {
           <IconHome /><small>Home</small>
         </Link>
         <Link className={isSendPage ? 'bottomNavActive' : ''} href="/send" aria-current={isSendPage ? 'page' : undefined}>
-          <IconArrowUp /><small>Send</small>
+          <IconArrowUp /><small>{t('send')}</small>
         </Link>
         <Link className={pathname === '/receive' ? 'bottomNavActive' : ''} href="/receive" aria-current={pathname === '/receive' ? 'page' : undefined}>
-          <IconArrowDown /><small>Receive</small>
+          <IconArrowDown /><small>{t('receive')}</small>
         </Link>
         <Link className={pathname === '/history' ? 'bottomNavActive' : ''} href="/history" aria-current={pathname === '/history' ? 'page' : undefined}>
-          <IconClock /><small>History</small>
+          <IconClock /><small>{t('history')}</small>
         </Link>
         <Link className={pathname === '/settings' ? 'bottomNavActive' : ''} href="/settings" aria-current={pathname === '/settings' ? 'page' : undefined}>
-          <IconSettings /><small>Settings</small>
+          <IconSettings /><small>{t('settings')}</small>
         </Link>
       </nav>
 

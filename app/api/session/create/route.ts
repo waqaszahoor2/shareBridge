@@ -1,5 +1,6 @@
 import { createCode, createSecret, enforceRateLimit, hashSecret, isSameOrigin, noStoreJson, SESSION_TTL_SECONDS , rateLimitHeaders } from '@/lib/server/security';
 import { del, hasRedis, putIfAbsent } from '@/lib/server/store';
+import { GLOBAL_CAP_ERROR, reserveDailySession } from '@/lib/server/globalCaps';
 import type { FileMeta } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -7,8 +8,11 @@ export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
 const MAX_FILES = 200;
-const MAX_SINGLE_FILE_SIZE = 50 * 1024 * 1024 * 1024; // 50GB
-const MAX_TOTAL_SIZE = 100 * 1024 * 1024 * 1024; // 100GB
+// Honest scale: receivers without disk streaming hold 128 MB in memory and
+// every byte transits the relay, so multi-GB promises were not realistic.
+// 2 GB per file / per transfer is the supported ceiling.
+export const MAX_SINGLE_FILE_SIZE = 2 * 1024 * 1024 * 1024; // 2 GB
+export const MAX_TOTAL_SIZE = 2 * 1024 * 1024 * 1024; // 2 GB
 
 export async function POST(request: Request) {
   try {
@@ -160,9 +164,9 @@ export async function POST(request: Request) {
             return noStoreJson(
               {
                 success: false,
-                error: `File "${f.name}" exceeds maximum allowed single file limit (50 GB).`,
+                error: `File "${f.name}" exceeds maximum allowed single file limit (2 GB).`,
                 code: 'FILE_TOO_LARGE',
-                reasons: ['Maximum supported single file size is 50 GB']
+                reasons: ['Maximum supported single file size is 2 GB']
               },
               { status: 400 }
             );
@@ -209,7 +213,6 @@ export async function POST(request: Request) {
             rawFileSize,
             isCompressed: f.isCompressed === true,
             type: String(f.type || 'application/octet-stream').slice(0, 120),
-            extension: String(f.extension || '').slice(0, 12),
             ...(typeof f.relativePath === 'string' && f.relativePath.trim()
               ? { relativePath: f.relativePath.trim().slice(0, 512) }
               : {}),
@@ -246,12 +249,18 @@ export async function POST(request: Request) {
       return noStoreJson(
         {
           success: false,
-          error: 'Total transfer size exceeds 100 GB limit.',
+          error: 'Total transfer size exceeds 2 GB limit.',
           code: 'TOTAL_SIZE_EXCEEDED',
-          reasons: ['Total size of all files combined cannot exceed 100 GB']
+          reasons: ['Total size of all files combined cannot exceed 2 GB']
         },
         { status: 400 }
       );
+    }
+
+    // Global daily cap (all senders together) so distributed abuse cannot
+    // burn the whole service quota. Generic error: no quota details leak.
+    if (!(await reserveDailySession())) {
+      return noStoreJson(GLOBAL_CAP_ERROR, { status: 503 });
     }
 
     const ownerToken = createSecret();

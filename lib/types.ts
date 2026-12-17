@@ -17,7 +17,8 @@ export type FileMeta = {
   rawFileSize: number;
   isCompressed: boolean;
   type: string;
-  extension: string;
+  // Derivable from the file name; not stored server-side anymore.
+  extension?: string;
   relativePath?: string;
   isStreamedZip?: boolean;
 };

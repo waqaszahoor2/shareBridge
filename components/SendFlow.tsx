@@ -98,6 +98,8 @@ import { IconArrowLeft, IconCheck, IconClose, IconDevices, IconFileText, IconFol
 import ToastNotification, { ToastMessage } from './ToastNotification';
 import TransferCode from './TransferCode';
 import TransferProgress from './TransferProgress';
+import ExpiryCountdown from './ExpiryCountdown';
+import { useLanguage } from '@/lib/client/i18n';
 import WorkflowSidebar from './WorkflowSidebar';
 
 type Selected = { file: File; meta: FileMeta };
@@ -106,6 +108,7 @@ const MAX_FILES = 200;
 const SENDER_STORAGE_KEY = 'peerbridge_sender_session';
 
 export default function SendFlow() {
+  const { t } = useLanguage();
   const [selected, setSelected] = useState<Selected[]>([]);
   const [state, setState] = useState<TransferState>('idle');
   const [code, setCode] = useState('');
@@ -1820,12 +1823,12 @@ export default function SendFlow() {
         <div className="flowHeader">
           <Link href="/" className="backLink">
             <IconArrowLeft />
-            <span>Back</span>
+            <span>{t('back')}</span>
           </Link>
-          <h1>Send Files &amp; Text</h1>
-          <p className="subtitle">Select files, a folder, or text to share.</p>
+          <h1>{t('sendTitle')}</h1>
+          <p className="subtitle">{t('sendSubtitle')}</p>
           <Link href="/receive" className="button buttonGhost buttonSmall transferModeSwitch">
-            Receive instead
+            {t('receiveInstead')}
           </Link>
         </div>
 
@@ -1834,6 +1837,11 @@ export default function SendFlow() {
         {safetyNumber && state !== 'idle' && state !== 'selecting' && (
           <SafetyNumber value={safetyNumber} />
         )}
+
+        {(state === 'waiting-for-receiver' ||
+          state === 'waiting-for-sender-approval' ||
+          state === 'connecting' ||
+          state === 'transferring') && <ExpiryCountdown expiresAt={expiresAt} />}
 
         {error && (
           <ErrorMessage
@@ -1985,7 +1993,7 @@ export default function SendFlow() {
             )}
             <div className="actionRow">
               <button type="button" className="button buttonGhost" onClick={resetToStart}>
-                Cancel
+                {t('cancel')}
               </button>
             </div>
           </div>
@@ -2031,18 +2039,18 @@ export default function SendFlow() {
               >
                 {isApproving ? (
                   <>
-                    <span className="spinner" aria-hidden="true" /> Approve &amp; Send Files
+                    <span className="spinner" aria-hidden="true" /> {t('approveSend')}
                   </>
                 ) : (
                   <>
                     <IconCheck />
-                    <span>Approve &amp; Send Files</span>
+                    <span>{t('approveSend')}</span>
                   </>
                 )}
               </button>
               <button type="button" className="button buttonGhost" onClick={declineReceiver} disabled={isApproving}>
                 <IconClose />
-                <span>Decline</span>
+                <span>{t('decline')}</span>
               </button>
             </div>
           </div>
@@ -2086,7 +2094,7 @@ export default function SendFlow() {
                 setState('cancelled');
                 setPeerStatus('Transfer cancelled');
               }}>
-                Cancel Transfer
+                {t('cancelTransfer')}
               </button>
             </div>
           </div>

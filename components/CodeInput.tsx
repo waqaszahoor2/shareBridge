@@ -2,6 +2,7 @@
 
 import { ChangeEvent, ClipboardEvent } from 'react';
 import { formatTransferCode, normalizeTransferCode } from '@/lib/utils/transferCode';
+import { useLanguage } from '@/lib/client/i18n';
 
 interface CodeInputProps {
   value: string;
@@ -18,6 +19,7 @@ export default function CodeInput({
   autoFocus = false,
   hasError = false
 }: CodeInputProps) {
+  const { t } = useLanguage();
   const cleanDigits = normalizeTransferCode(value);
   const displayValue = formatTransferCode(cleanDigits);
 
@@ -52,13 +54,15 @@ export default function CodeInput({
           autoFocus={autoFocus}
           className={`codeInput ${hasError ? 'inputError' : ''}`}
           autoComplete="off"
-          aria-label="6-Digit Transfer Code"
+          aria-label={t('transferCodeLabel')}
+          aria-describedby="transferCodeHelp"
+          aria-invalid={hasError || undefined}
         />
       </div>
-      <div className="inputHelperRow">
-        <span className="helperText">Format: XXX-XXX</span>
+      <div className="inputHelperRow" id="transferCodeHelp">
+        <span className="helperText">{t('codeFormat')}</span>
         <span className="dotSeparator">•</span>
-        <span className="helperText">Only numbers are allowed</span>
+        <span className="helperText">{t('onlyNumbers')}</span>
       </div>
     </div>
   );

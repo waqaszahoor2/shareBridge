@@ -4,6 +4,7 @@ import { FormEvent, useState } from 'react';
 import { parseJoinInput } from '@/lib/crypto/sessionCrypto';
 import { IconAlert, IconQrCode } from './Icons';
 import CodeInput from './CodeInput';
+import { useLanguage } from '@/lib/client/i18n';
 
 interface ReceiverJoinProps {
   onJoin: (joinInput: string) => Promise<void> | void;
@@ -12,6 +13,7 @@ interface ReceiverJoinProps {
 }
 
 export default function ReceiverJoin({ onJoin, disabled = false, loading = false }: ReceiverJoinProps) {
+  const { t } = useLanguage();
   const [codeDigits, setCodeDigits] = useState('');
   const [joinLinkInput, setJoinLinkInput] = useState('');
   const [showAdvancedInput, setShowAdvancedInput] = useState(false);
@@ -48,8 +50,8 @@ export default function ReceiverJoin({ onJoin, disabled = false, loading = false
   return (
     <form className="joinForm" onSubmit={handleSubmit} noValidate>
       <div className="joinHeader">
-        <h3>Join Transfer</h3>
-        <p className="joinSubtext">Enter the 6-digit code or paste the receiver link.</p>
+        <h3>{t('joinTransfer')}</h3>
+        <p className="joinSubtext">{t('joinHint')}</p>
       </div>
 
       {!showAdvancedInput ? (
@@ -62,7 +64,7 @@ export default function ReceiverJoin({ onJoin, disabled = false, loading = false
         />
       ) : (
         <div className="inputGroup">
-          <label htmlFor="zkJoinInput" className="inputLabel">Receiver Link</label>
+          <label htmlFor="zkJoinInput" className="inputLabel">{t('receiverLink')}</label>
           <input
             id="zkJoinInput"
             type="text"
@@ -83,13 +85,14 @@ export default function ReceiverJoin({ onJoin, disabled = false, loading = false
         <button
           type="button"
           className="linkToggleBtn"
+          aria-expanded={showAdvancedInput}
           onClick={() => {
             setShowAdvancedInput((prev) => !prev);
             setValidationError('');
           }}
         >
           <IconQrCode />
-          <span>{showAdvancedInput ? 'Use 6-digit quick code' : 'Paste receiver link'}</span>
+          <span>{showAdvancedInput ? t('useQuickCode') : t('pasteLink')}</span>
         </button>
       </div>
 
@@ -110,7 +113,7 @@ export default function ReceiverJoin({ onJoin, disabled = false, loading = false
             <span className="spinner" aria-hidden="true" /> Connecting to Sender...
           </>
         ) : (
-          'Join Transfer'
+          t('joinTransfer')
         )}
       </button>
     </form>

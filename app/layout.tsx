@@ -2,6 +2,8 @@ import type { Metadata, Viewport } from 'next';
 import { JetBrains_Mono, Plus_Jakarta_Sans } from 'next/font/google';
 import AppHeader from '@/components/AppHeader';
 import ServiceWorkerRegistration from '@/components/ServiceWorkerRegistration';
+import ClientErrorBeacon from '@/components/ClientErrorBeacon';
+import Link from 'next/link';
 import './globals.css';
 
 const uiFont = Plus_Jakarta_Sans({
@@ -65,10 +67,15 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
       <body className={`${uiFont.variable} ${monoFont.variable}`} suppressHydrationWarning>
         <AppHeader />
         <ServiceWorkerRegistration />
+        <ClientErrorBeacon />
         {children}
         <footer className="siteFooter">
           <div className="shell footerInner">
             <span>© {new Date().getFullYear()} Share Bridge</span>
+            <span className="footerLinks">
+              <Link href="/privacy">Privacy</Link>
+              <Link href="/terms">Terms</Link>
+            </span>
             <span>Private and secure. Works across networks.</span>
           </div>
         </footer>

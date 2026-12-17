@@ -5,6 +5,8 @@ import { buildReceiverDeepLink } from '@/lib/crypto/sessionCrypto';
 import { formatTransferCode, normalizeTransferCode } from '@/lib/utils/transferCode';
 import { IconCheck, IconCopy, IconLink, IconQrCode } from './Icons';
 import QrCodeCanvas from './QrCodeCanvas';
+import { useLanguage } from '@/lib/client/i18n';
+import { formatCountdown } from '@/lib/client/countdown';
 
 interface TransferCodeProps {
   code: string;
@@ -14,6 +16,7 @@ interface TransferCodeProps {
 }
 
 export default function TransferCode({ code, sessionSecret, secondsLeft, onCopySuccess }: TransferCodeProps) {
+  const { t } = useLanguage();
   const [copiedType, setCopiedType] = useState<'code' | 'link' | null>(null);
   const [showQr, setShowQr] = useState(true);
   const [origin, setOrigin] = useState('');
@@ -29,10 +32,7 @@ export default function TransferCode({ code, sessionSecret, secondsLeft, onCopyS
   const joinToken = sessionSecret || rawCode;
   const deepLink = origin ? buildReceiverDeepLink(origin, joinToken) : '';
 
-  const safeSecondsLeft = Math.max(0, secondsLeft);
-  const minutes = Math.floor(safeSecondsLeft / 60);
-  const seconds = safeSecondsLeft % 60;
-  const timeString = `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+  const timeString = formatCountdown(secondsLeft);
 
   async function copyValue(value: string, type: 'code' | 'link', label: string) {
     if (!value) return;
@@ -57,7 +57,7 @@ export default function TransferCode({ code, sessionSecret, secondsLeft, onCopyS
     <div className="transferCodeBox">
       <div className="transferCodeGrid">
         <div className="transferCodeMain">
-          <span className="codeLabel">Join Code</span>
+          <span className="codeLabel">{t('joinCode')}</span>
           <div className="codeDisplay">
             <span className="codeDigits mono">{formattedCode || code.slice(0, 8)}</span>
             <button
@@ -67,7 +67,7 @@ export default function TransferCode({ code, sessionSecret, secondsLeft, onCopyS
               aria-label="Copy transfer code"
             >
               {copiedType === 'code' ? <IconCheck /> : <IconCopy />}
-              <span>{copiedType === 'code' ? 'Copied' : 'Copy Code'}</span>
+              <span>{copiedType === 'code' ? t('copied') : t('copyCode')}</span>
             </button>
           </div>
 
@@ -86,13 +86,13 @@ export default function TransferCode({ code, sessionSecret, secondsLeft, onCopyS
               onClick={() => copyValue(deepLink, 'link', 'Receiver link copied')}
             >
               {copiedType === 'link' ? <IconCheck /> : <IconLink />}
-              <span>{copiedType === 'link' ? 'Copied Link' : 'Copy Link'}</span>
+              <span>{copiedType === 'link' ? t('copiedLink') : t('copyLink')}</span>
             </button>
           </div>
 
           <div className="codeFooterRow">
             <div className="codeExpiry">
-              <span>Expires in:</span>
+              <span>{t('expiresIn')}:</span>
               <strong className={`mono ${secondsLeft < 120 ? 'expiryWarning' : ''}`}>{timeString}</strong>
             </div>
             <button
@@ -101,7 +101,7 @@ export default function TransferCode({ code, sessionSecret, secondsLeft, onCopyS
               onClick={() => setShowQr((prev) => !prev)}
             >
               <IconQrCode />
-              <span>{showQr ? 'Hide QR' : 'Show QR'}</span>
+              <span>{showQr ? t('hideQr') : t('showQr')}</span>
             </button>
           </div>
         </div>
@@ -109,7 +109,7 @@ export default function TransferCode({ code, sessionSecret, secondsLeft, onCopyS
         {showQr && (
           <div className="transferCodeQr">
             <QrCodeCanvas value={deepLink} size={160} label="Scan to receive files" />
-            <span className="qrCaption">Scan to receive</span>
+            <span className="qrCaption">{t('scanToReceive')}</span>
           </div>
         )}
       </div>

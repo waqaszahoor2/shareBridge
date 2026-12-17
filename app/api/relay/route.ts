@@ -9,6 +9,7 @@ import {
 } from '@/lib/server/security';
 import { hasRedis, pipeline, put } from '@/lib/server/store';
 import { authenticateSignalWithRecords } from '@/lib/server/signalAuth';
+import { GLOBAL_CAP_ERROR, reserveDailyRelayBytes } from '@/lib/server/globalCaps';
 import {
   extendSessionTtl,
   purgeRelay,
@@ -375,6 +376,19 @@ export async function POST(request: Request) {
           return noStoreJson({ success: false, error: 'Invalid relay item.' }, { status: 400 });
         }
         items.push(item);
+      }
+      // Global daily relay-byte cap: count only pieces beyond the
+      // receiver-acknowledged point so resume retries of already-counted
+      // pieces do not burn quota twice. Decoded size is ~3/4 of base64.
+      const newBytes = items.reduce(
+        (sum, item) =>
+          item.kind === 'chunk' && item.seq > meta.ackedSeq
+            ? sum + Math.floor((item.data.length * 3) / 4)
+            : sum,
+        0
+      );
+      if (!(await reserveDailyRelayBytes(newBytes))) {
+        return noStoreJson(GLOBAL_CAP_ERROR, { status: 503 });
       }
       const stale = Date.now() - meta.updatedAt > 60_000;
       const commands: Array<Array<string | number>> = items.map((item) => [

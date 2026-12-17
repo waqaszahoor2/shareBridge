@@ -2317,3 +2317,45 @@ a {
   color: var(--status-warning);
   font-size: 12px;
 }
+
+/* Accessibility helper: announced by screen readers, not shown. */
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.expiryCountdown {
+  margin: 0.5rem 0 0;
+  font-size: 0.9rem;
+  opacity: 0.85;
+}
+
+.languageToggle select {
+  min-height: 2.25rem;
+  border-radius: 0.5rem;
+  padding: 0.25rem 0.5rem;
+  font: inherit;
+}
+
+.footerLinks {
+  display: inline-flex;
+  gap: 1rem;
+}
+
+.legalPage {
+  max-width: 44rem;
+  padding-top: 2rem;
+  padding-bottom: 3rem;
+  line-height: 1.65;
+}
+
+.legalPage h2 {
+  margin-top: 1.75rem;
+}

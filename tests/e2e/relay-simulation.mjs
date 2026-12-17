@@ -36,6 +36,7 @@ function cmd(args) {
     case 'DEL': { let n = 0; for (const k of a) { if (kv.delete(k)) n++; lists.delete(k); } return n; }
     case 'EXPIRE': return kv.has(a[0]) || lists.has(a[0]) ? 1 : 0;
     case 'INCR': { const v = Number(kv.get(a[0]) || 0) + 1; kv.set(a[0], String(v)); return v; }
+    case 'INCRBY': { const v = Number(kv.get(a[0]) || 0) + Number(a[1] || 0); kv.set(a[0], String(v)); return v; }
     case 'RPUSH': { const l = lists.get(a[0]) || []; l.push(...a.slice(1)); lists.set(a[0], l); return l.length; }
     case 'LTRIM': { const l = lists.get(a[0]) || []; const s = Number(a[1]), e = Number(a[2]); lists.set(a[0], l.slice(s < 0 ? Math.max(0, l.length + s) : s, e < 0 ? l.length + e + 1 : e + 1)); return 'OK'; }
     case 'LRANGE': { const l = lists.get(a[0]) || []; return l.slice(Number(a[1]), Number(a[2]) === -1 ? undefined : Number(a[2]) + 1); }

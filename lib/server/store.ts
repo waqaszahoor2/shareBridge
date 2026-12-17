@@ -201,6 +201,31 @@ export async function readSignals(key: string): Promise<string[]> {
   return localLists.get(key)?.values ?? [];
 }
 
+export async function incrementByWithTtl(
+  key: string,
+  amount: number,
+  ttlSeconds: number
+): Promise<number> {
+  if (hasRedis()) {
+    const res = await safeRedisPipeline([
+      ['INCRBY', key, amount],
+      ['EXPIRE', key, ttlSeconds]
+    ]);
+    if (res.ok && res.results && res.results[0] !== undefined) {
+      return Number(res.results[0]);
+    }
+  }
+
+  cleanLocalKey(key);
+  const existing = localKv.get(key);
+  const current = Number(existing?.value ?? '0') + amount;
+  localKv.set(key, {
+    value: String(current),
+    expiresAt: existing?.expiresAt ?? now() + ttlSeconds * 1000
+  });
+  return current;
+}
+
 export async function incrementWithTtl(key: string, ttlSeconds: number): Promise<number> {
   if (hasRedis()) {
     const res = await safeRedisPipeline([
@@ -328,6 +353,16 @@ function localCommand(args: Array<string | number>): unknown {
       const list = localLists.get(rest[0]);
       if (list) list.expiresAt = now() + Number(rest[1]) * 1000;
       return item || list ? 1 : 0;
+    }
+    case 'INCRBY': {
+      cleanLocalKey(rest[0]);
+      const existing = localKv.get(rest[0]);
+      const value = Number(existing?.value ?? '0') + Number(rest[1] || '0');
+      localKv.set(rest[0], {
+        value: String(value),
+        expiresAt: existing?.expiresAt ?? now() + 90_000
+      });
+      return value;
     }
     case 'INCR': {
       cleanLocalKey(rest[0]);
