@@ -929,7 +929,6 @@ export default function SendFlow() {
             });
           }
         } catch (err) {
-          console.warn('[WebRTC] ICE restart failed:', err);
         }
       };
 
@@ -1144,7 +1143,6 @@ export default function SendFlow() {
     }
     setIceRoute('server-relay');
     if (!completedRef.current) setPeerStatus('Connecting...');
-    console.info('[ShareBridge] Backup connection:', reason);
     // Offline wait: retry until the generous cap. If the other device is
     // offline we wait for it to return and resume from the last
     // acknowledged piece; a disconnect is never terminal before the cap.

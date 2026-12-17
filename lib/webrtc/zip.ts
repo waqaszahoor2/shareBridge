@@ -178,8 +178,8 @@ export async function downloadFilesAsZip(files: ZipFile[]): Promise<boolean> {
     }, 60_000);
     return true;
   } catch (error) {
-    if (writer?.abort) await writer.abort().catch((abortError) => console.warn('[ZIP] Could not cancel the incomplete archive file.', abortError));
-    else if (writer) await writer.close().catch((closeError) => console.warn('[ZIP] Could not close the archive file.', closeError));
+    if (writer?.abort) await writer.abort().catch(() => {});
+    else if (writer) await writer.close().catch(() => {});
     throw error;
   }
 }

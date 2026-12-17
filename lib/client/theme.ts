@@ -9,7 +9,6 @@ export function readThemeMode(): ThemeMode {
     const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
     if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
   } catch (error) {
-    console.warn('Could not read saved theme preference.', error);
   }
   return 'system';
 }
@@ -26,7 +25,6 @@ export function saveThemeMode(mode: ThemeMode): boolean {
     window.dispatchEvent(new CustomEvent(THEME_CHANGE_EVENT, { detail: mode }));
     return true;
   } catch (error) {
-    console.warn('Theme was applied but could not be saved for future visits.', error);
     return false;
   }
 }

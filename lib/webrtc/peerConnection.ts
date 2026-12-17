@@ -43,17 +43,12 @@ export async function fetchIceServers(auth?: IceServerAuth): Promise<RTCIceServe
         iceServers?: RTCIceServer[];
       };
       if (data.success && Array.isArray(data.iceServers)) {
-        if (!data.relayAvailable) {
-          console.warn('[WebRTC] No TURN relay is configured; cross-network connectivity cannot be guaranteed.');
-        }
         return mergeIceServers([...buildIceServersSync(), ...data.iceServers]);
       }
-      console.warn('[WebRTC] TURN credentials response was invalid; trying configured fallback ICE servers.');
-    } else {
-      console.warn(`[WebRTC] TURN credentials request failed (${res.status}); trying configured fallback ICE servers.`);
     }
-  } catch (error) {
-    console.warn('[WebRTC] Could not fetch TURN credentials; trying configured fallback ICE servers.', error);
+  } catch {
+    // Fall through to public STUN only; the encrypted backup path does
+    // not depend on this request succeeding.
   } finally {
     clearTimeout(timeout);
   }
@@ -88,16 +83,10 @@ function mergeIceServers(servers: RTCIceServer[]): RTCIceServer[] {
 }
 
 export function buildIceServersSync(): RTCIceServer[] {
-  const servers: RTCIceServer[] = [DEFAULT_STUN_SERVERS];
-
-  const turnUrl = process.env.NEXT_PUBLIC_TURN_URL;
-  const username = process.env.NEXT_PUBLIC_TURN_USERNAME;
-  const credential = process.env.NEXT_PUBLIC_TURN_CREDENTIAL;
-  if (turnUrl && username && credential) {
-    servers.push({ urls: turnUrl, username, credential });
-  }
-
-  return servers;
+  // Public STUN only. TURN credentials are secrets: they are issued
+  // short-lived by the authenticated server route and must never be
+  // shipped in the client bundle via NEXT_PUBLIC_* variables.
+  return [DEFAULT_STUN_SERVERS];
 }
 
 export const buildIceServers = buildIceServersSync;
@@ -127,7 +116,7 @@ export async function createPeerConnection(options: { forceTurn?: boolean; allow
   const allowRelay = options.allowRelayFallback ?? settings.allowRelayFallback;
   const allIceServers = await getIceServers(options.auth);
   const iceServers = allowRelay ? allIceServers : allIceServers.filter((s) => !isRelayServer(s));
-  const forceTurn = allowRelay && (options.forceTurn ?? process.env.NEXT_PUBLIC_FORCE_TURN === 'true');
+  const forceTurn = allowRelay && Boolean(options.forceTurn);
 
   const configuration: RTCConfiguration = {
     iceServers,
@@ -138,9 +127,6 @@ export async function createPeerConnection(options: { forceTurn?: boolean; allow
 
   const pc = new RTCPeerConnection(configuration);
 
-  pc.onicecandidateerror = (event) => {
-    console.warn('[WebRTC ICE Candidate Error]', event.url, event.errorCode, event.errorText);
-  };
 
   return pc;
 }

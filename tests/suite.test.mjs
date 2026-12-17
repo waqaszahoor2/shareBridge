@@ -1187,7 +1187,7 @@ test('receiver joining by code derives same key as sender', async () => {
   assert.ok(send.includes('agreedSessionSecret(sessionSecretRef.current || undefined, relay.receiverSecretKnown)'));
   assert.ok(send.includes('agreedSessionSecret(sessionSecretRef.current || undefined, message.secretKnown)'));
   assert.ok(relayRoute.includes('meta.receiverSecretKnown = body.receiverSecretKnown === true'));
-  assert.ok(receive.includes('Receiver backup attempt failed, will resume'));
+  assert.ok(!receive.includes('console.'), 'no client console output');
 });
 
 // Test 54: receiver shows live percentage + speed (user request)
@@ -1593,4 +1593,65 @@ test('manifest, icons, OG metadata, dead files gone, CI workflow', async () => {
   assert.ok(receive.includes('Share / Save'));
   assert.ok(receive.includes('navigator.canShare'));
   assert.ok(receive.includes('directSupported'));
+});
+
+// Test 62: security hardening — headers/CSP, no source maps, no client
+// console, no secrets in client code, server-side authority on every route
+test('security hardening: headers, no maps, no client console or secrets', async () => {
+  const { readdir } = await import('node:fs/promises');
+  const config = await readFile(new URL('../next.config.mjs', import.meta.url), 'utf8');
+  assert.ok(config.includes('productionBrowserSourceMaps: false'));
+  assert.ok(config.includes('poweredByHeader: false'));
+  for (const header of [
+    'Content-Security-Policy', 'Strict-Transport-Security', 'X-Content-Type-Options',
+    'Referrer-Policy', 'Permissions-Policy', 'Cross-Origin-Opener-Policy',
+    'Cross-Origin-Resource-Policy', 'Cross-Origin-Embedder-Policy', 'X-Frame-Options'
+  ]) assert.ok(config.includes(header), `missing header ${header}`);
+  for (const directive of [
+    "default-src 'self'", "object-src 'none'", "frame-ancestors 'none'",
+    "frame-src 'none'", "base-uri 'self'", "form-action 'self'",
+    "manifest-src 'self'", "style-src 'self'", "connect-src 'self' stun: turn: turns:"
+  ]) assert.ok(config.includes(directive), `missing CSP ${directive}`);
+  assert.ok(!config.includes('fonts.googleapis.com') && !config.includes('fonts.gstatic.com'),
+    'fonts are self-hosted; no third-party font origin in CSP');
+  // unsafe-eval only inside the isDev branch, never in production CSP.
+  assert.ok(config.includes("isDev ? \" 'unsafe-eval'\" : ''"));
+
+  async function walk(dir) {
+    const out = [];
+    for (const entry of await readdir(new URL(dir, import.meta.url), { withFileTypes: true })) {
+      if (entry.isDirectory()) out.push(...await walk(`${dir}${entry.name}/`));
+      else if (/\.(ts|tsx)$/.test(entry.name)) out.push(`${dir}${entry.name}`);
+    }
+    return out;
+  }
+  const clientFiles = [
+    ...await walk('../components/'), ...await walk('../lib/client/'),
+    ...await walk('../lib/webrtc/'), ...await walk('../lib/crypto/'),
+    ...await walk('../lib/relay/'), ...await walk('../workers/')
+  ];
+  assert.ok(clientFiles.length > 20);
+  for (const file of clientFiles) {
+    const text = await readFile(new URL(file, import.meta.url), 'utf8');
+    assert.ok(!/console\.(log|info|warn|error|debug|trace)\s*\(/.test(text),
+      `client console call in ${file}`);
+    assert.ok(!/NEXT_PUBLIC_\w*(TURN|SECRET|TOKEN|PASSWORD|CREDENTIAL|KEY)/.test(text),
+      `public secret env reference in ${file}`);
+    assert.ok(!/dangerouslySetInnerHTML|\.innerHTML\s*=|\beval\s*\(|new Function\s*\(/.test(text),
+      `XSS sink in ${file}`);
+    assert.ok(!/UPSTASH_|TURN_SECRET|REDIS/.test(text), `server secret name in client ${file}`);
+  }
+
+  // Every state-changing API route: same-origin + rate limit + bounded body.
+  // Health is the only public GET and returns no configuration details.
+  const apiFiles = await walk('../app/api/');
+  assert.ok(apiFiles.length >= 10);
+  for (const file of apiFiles) {
+    const text = await readFile(new URL(file, import.meta.url), 'utf8');
+    if (file.endsWith('health/route.ts')) continue;
+    assert.ok(text.includes('isSameOrigin'), `no origin check in ${file}`);
+    assert.ok(/enforceRateLimit|rateLimit/.test(text), `no rate limit in ${file}`);
+    assert.ok(/raw\.length >|content-length|RELAY_MAX_BODY_BYTES/.test(text),
+      `no body-size bound in ${file}`);
+  }
 });

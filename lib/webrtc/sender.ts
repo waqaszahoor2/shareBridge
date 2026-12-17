@@ -91,7 +91,6 @@ export async function sendSelectedFiles(args: {
       }
       onStatsUpdate?.({ route, rttMs, chunkSize, activeStreams });
     } catch (error) {
-      console.warn('[WebRTC] Could not update adaptive chunk size.', error);
     }
   };
 

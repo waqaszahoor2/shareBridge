@@ -333,7 +333,6 @@ export function startSignalSubscription(
       }
     } catch (error) {
       if (!active) return;
-      console.warn('[Signal] Realtime stream disconnected; using HTTP polling fallback.', error);
       startFallback();
       retryTimer = setTimeout(() => void connect(), 3_000);
     }

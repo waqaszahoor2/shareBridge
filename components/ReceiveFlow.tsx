@@ -1240,7 +1240,6 @@ export default function ReceiveFlow() {
       if (userCancelledRef.current || stateRef.current === 'completed') return;
       // Console-only diagnostic (simple UI text unchanged): a silent
       // retry loop here hid the 796-737 decrypt failure for 5 minutes.
-      console.error('[ShareBridge] Receiver backup attempt failed, will resume:', cause);
       relayStartedRef.current = false;
       // Offline wait: restart the watcher and re-accept the same offer
       // (same key, resume from acknowledged sequence) until the cap.

@@ -8,7 +8,6 @@ export function sendControl(channel: RTCDataChannel | null | undefined, message:
     channel.send(JSON.stringify(message));
     return true;
   } catch (err) {
-    console.warn('Control message send skipped (channel not open):', err);
     return false;
   }
 }

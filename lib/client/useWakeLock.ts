@@ -21,7 +21,6 @@ export function useWakeLock(active: boolean) {
         lock = await wakeLock.request('screen');
         if (disposed) await lock.release();
       } catch (error) {
-        console.warn('[Wake Lock] Could not keep the screen awake.', error);
       }
     };
     const onVisibilityChange = () => {
@@ -33,7 +32,7 @@ export function useWakeLock(active: boolean) {
     return () => {
       disposed = true;
       document.removeEventListener('visibilitychange', onVisibilityChange);
-      if (lock) void lock.release().catch((error) => console.warn('[Wake Lock] Could not release the screen lock.', error));
+      if (lock) void lock.release().catch(() => {});
     };
   }, [active]);
 }
