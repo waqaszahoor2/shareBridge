@@ -36,8 +36,10 @@ import {
   BACKUP_OFFER_WAIT_MS,
   BACKUP_REQUEST_REPEAT_MS,
   DISCONNECT_GRACE_MS,
+  HEARTBEAT_MS,
   backupWaitExpired,
   canShowTerminalError,
+  nextReconnectDelayMs,
   resumeNextSeq,
   shouldSwitchToBackup
 } from '@/lib/client/fallbackPolicy';
@@ -60,8 +62,11 @@ import { downloadFilesAsZip } from '@/lib/webrtc/zip';
 import {
   deriveDiscoveryHash,
   deriveSessionAesKey,
+  exportPrivateKeyJwk,
   exportPublicKeyJwk,
   generateEcdhKeyPair,
+  generatePersistableEcdhKeyPair,
+  importEcdhKeyPair,
   importEcdhPublicKey,
   parseJoinInput
 } from '@/lib/crypto/sessionCrypto';
@@ -427,6 +432,44 @@ export default function ReceiveFlow() {
     codeRef.current = code;
   }, [state, code]);
 
+  // Heartbeat + reconnect: keep session alive while waiting for the other
+  // device, and resume immediately on online/visible.
+  useEffect(() => {
+    if (!code) return;
+    const heartbeat = async () => {
+      const sessionKey = sessionIdRef.current || codeRef.current;
+      if (!sessionKey || !resumeTokenRef.current || completedRef.current || userCancelledRef.current) return;
+      try {
+        await getSessionStatus({ code: sessionKey, role: 'receiver', token: resumeTokenRef.current });
+      } catch {
+        if (!completedRef.current && stateRef.current === 'transferring') {
+          setPeerStatus('Waiting for other device...');
+        }
+      }
+    };
+    const onOnline = () => {
+      void heartbeat();
+      const session = backupSessionRef.current;
+      if (session && !completedRef.current && !userCancelledRef.current) {
+        setPeerStatus('Resuming...');
+        startRelayWatcher(session);
+        if (!relayStartedRef.current) requestBackup(session);
+      }
+    };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') onOnline();
+    };
+    const timer = setInterval(() => void heartbeat(), HEARTBEAT_MS);
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [code]);
+
   useEffect(() => {
     setSupportsDirectory(
       typeof window !== 'undefined' &&
@@ -658,8 +701,16 @@ export default function ReceiveFlow() {
     userCancelledRef.current = false;
     setState('connecting');
     setPeerStatus('Connecting...');
+    backupSessionRef.current = session;
+    if (!backupStartedAtRef.current) backupStartedAtRef.current = Date.now();
     startRelayWatcher(session);
     startProgressWatchdog(session);
+    // Backup-only by default (see sender): parallel direct/backup races
+    // delivered manifest with zero bytes. Direct only if backup is off.
+    if (readSettings().allowRelayFallback) {
+      setPeerStatus('Waiting for other device...');
+      return;
+    }
 
     try {
       if (!workerBridgeRef.current) workerBridgeRef.current = new TransferWorkerBridge();
@@ -675,10 +726,7 @@ export default function ReceiveFlow() {
           // channels opened, silence by now means the direct path is dead.
           requestBackup(session);
         } else {
-          cleanupConnection(true);
-          updateState('failed');
-          setError('Connection timed out. Please try again.');
-          setErrorReasons(isRelayDisabledErrorReasons());
+          setPeerStatus('Waiting for other device...');
         }
       }, relayAllowed ? 15_000 : 90_000);
 
@@ -753,11 +801,9 @@ export default function ReceiveFlow() {
           if (relayStartedRef.current || userCancelledRef.current || stateRef.current === 'completed') return;
           if (readSettings().allowRelayFallback) {
             requestBackup(session);
-          } else if (!cancelledRef.current) {
-            cleanupConnection(false);
-            setState('failed');
-            setError('Connection interrupted. Your progress is saved — please try again.');
-            setErrorReasons(isRelayDisabledErrorReasons());
+          } else {
+            setPeerStatus('Waiting for other device...');
+            pc.restartIce();
           }
         }
       };
@@ -784,9 +830,11 @@ export default function ReceiveFlow() {
         requestBackup(session);
         return;
       }
-      cleanupConnection(false);
-      setState('failed');
-      setError('Could not connect. Please try again.');
+      setPeerStatus('Waiting for other device...');
+      rtcInitiatedRef.current = false;
+      setTimeout(() => {
+        if (!userCancelledRef.current && !completedRef.current) void initWebRTCConnection(session);
+      }, 5_000);
     }
   }
 
@@ -877,10 +925,26 @@ export default function ReceiveFlow() {
         800
       );
     } catch (cause) {
+      const err = cause instanceof Error ? cause : new Error('Could not connect to transfer.');
+      const retryable =
+        Boolean(existingResumeToken || resumeTokenRef.current) ||
+        /network|timed out|server|unable to connect|fetch/i.test(err.message);
+      if (retryable && !userCancelledRef.current) {
+        // Sender/device may be offline: wait and rejoin the same session,
+        // resuming from checkpoints/acknowledged pieces.
+        if (!backupStartedAtRef.current) backupStartedAtRef.current = Date.now();
+        setState('joining');
+        setPeerStatus('Waiting for other device...');
+        setTimeout(() => {
+          if (!userCancelledRef.current && !completedRef.current) {
+            void connectWithCode(rawJoinInput, existingReceiverId, existingResumeToken);
+          }
+        }, 5_000);
+        return;
+      }
       cleanupConnection(false);
       setState('failed');
       setPeerStatus('Not connected');
-      const err = cause instanceof Error ? cause : new Error('Could not connect to transfer.');
       setError('Could not join. Check the code and try again.');
       setErrorReasons([
         'The code may be wrong or expired (10-minute limit)',
@@ -904,14 +968,14 @@ export default function ReceiveFlow() {
     relayWatcherActiveRef.current = true;
     void (async () => {
       while (relayWatcherActiveRef.current && !userCancelledRef.current) {
-        if (stateRef.current === 'completed' || stateRef.current === 'failed') break;
+        if (stateRef.current === 'completed') break;
         try {
           const result = await relayState(relayCredentials(session));
           const relay = result.relay;
-          if (relay?.status === 'cancelled' && relayStartedRef.current && !completedRef.current) {
-            // Could be direct-won race cancellation; do not terminal-fail
-            // or kill the watcher while direct/backup can still complete.
-            setPeerStatus('Connecting...');
+          if (relay?.status === 'cancelled' && !completedRef.current) {
+            // Sender may re-offer after reconnecting; keep waiting.
+            setPeerStatus('Waiting for other device...');
+            requestBackup(session);
           }
           if (relay && relay.status !== 'cancelled' && !relayStartedRef.current) {
             await acceptRelay(session, relay);
@@ -933,11 +997,8 @@ export default function ReceiveFlow() {
             cleanupConnection(true);
             updateState('failed');
             setPeerStatus('Not connected');
-            setError('Could not connect. Please try again.');
-            setErrorReasons([
-              'Keep the sender page open and ask them to approve again',
-              'Check both devices are online, then re-enter the code'
-            ]);
+            setError('The other device did not come back. Please ask for a new code.');
+            setErrorReasons(['Check both devices are online, then re-enter the code']);
             break;
           }
         } catch {
@@ -1022,7 +1083,29 @@ export default function ReceiveFlow() {
 
       if (!relayWorkerBridgeRef.current) relayWorkerBridgeRef.current = new TransferWorkerBridge();
       if (!backupStartedAtRef.current) backupStartedAtRef.current = Date.now();
-      if (!relayKeyPairRef.current) relayKeyPairRef.current = await generateEcdhKeyPair();
+      if (!relayKeyPairRef.current) {
+        // Restore the persisted backup key after reload (server rejects a
+        // different key once accepted), else generate + persist a new one.
+        try {
+          const stored = readSessionSnapshot(STORAGE_KEY);
+          const parsed = stored ? JSON.parse(stored) : null;
+          if (parsed?.relayPublicKey && parsed?.relayPrivateKey) {
+            relayKeyPairRef.current = await importEcdhKeyPair(parsed.relayPublicKey, parsed.relayPrivateKey);
+          }
+        } catch {}
+      }
+      if (!relayKeyPairRef.current) {
+        relayKeyPairRef.current = await generatePersistableEcdhKeyPair();
+        try {
+          const stored = readSessionSnapshot(STORAGE_KEY);
+          const base = stored ? JSON.parse(stored) : {};
+          writeSessionSnapshot(STORAGE_KEY, JSON.stringify({
+            ...base,
+            relayPublicKey: await exportPublicKeyJwk(relayKeyPairRef.current.publicKey),
+            relayPrivateKey: await exportPrivateKeyJwk(relayKeyPairRef.current.privateKey)
+          }));
+        } catch {}
+      }
       const receiverPair = relayKeyPairRef.current;
       const senderPub = await importEcdhPublicKey(relay.senderPublicKey);
       const aesKey = await deriveSessionAesKey(
@@ -1084,24 +1167,22 @@ export default function ReceiveFlow() {
     } catch (cause) {
       if (userCancelledRef.current || stateRef.current === 'completed') return;
       relayStartedRef.current = false;
-      // Retryable: restart the watcher so the same offer is re-accepted
-      // (same key pair, resume from acknowledged sequence) instead of a
-      // terminal error with a dead watcher. Bounded by the offer deadline.
+      // Offline wait: restart the watcher and re-accept the same offer
+      // (same key, resume from acknowledged sequence) until the cap.
+      // A disconnect/offline device is never terminal before then.
       if (!relayDeadlineRef.current) {
         relayDeadlineRef.current = Date.now() + BACKUP_OFFER_WAIT_MS;
       }
-      if (
-        readSettings().allowRelayFallback &&
-        !canShowTerminalError({
-          backupAllowed: true,
-          backupStartedAt: backupStartedAtRef.current,
-          now: Date.now()
-        })
-      ) {
-        setPeerStatus('Reconnecting...');
+      if (!canShowTerminalError({
+        backupAllowed: true,
+        backupStartedAt: backupStartedAtRef.current,
+        now: Date.now()
+      })) {
+        setPeerStatus('Waiting for other device...');
         relayWatcherActiveRef.current = false;
-        await sleep(1_500);
+        await sleep(nextReconnectDelayMs(2));
         if (!userCancelledRef.current && (stateRef.current as string) !== 'completed') {
+          setPeerStatus('Resuming...');
           startRelayWatcher(session);
           startProgressWatchdog(session);
         }
@@ -1204,10 +1285,14 @@ export default function ReceiveFlow() {
       );
       const relay = result.relay as RelayState | null;
       if (!relay) throw new Error('This transfer code has expired. Please create a new transfer.');
-      if (relay.status === 'cancelled') throw new Error('Sender cancelled the transfer.');
+      if (relay.status === 'cancelled') throw new Error('Backup was cancelled; waiting for sender to resume.');
       const items = result.items || [];
       if (items.length > 0) markProgress();
       if (items.length === 0) {
+        // Sender offline / between pieces: wait, resume where it stopped.
+        if (Date.now() - lastProgressRef.current > 10_000) {
+          setPeerStatus('Waiting for other device...');
+        }
         await sleep(500);
         continue;
       }
@@ -1256,8 +1341,17 @@ export default function ReceiveFlow() {
         setPeerStatus('Transfer complete');
         clearSessionSnapshot(STORAGE_KEY);
         setToast({ id: Date.now().toString(), type: 'success', text: 'All files received.' });
-        // Give the sender a moment to observe completion before purging.
+        // Confirm to sender via signal as well as the ack above, and give
+        // it time to observe completion before purging (it may be offline
+        // right now; session-gone after all pieces also confirms).
         const sessionKey = sessionIdRef.current || code;
+        void sendSignal({
+          code: sessionKey,
+          role: 'receiver',
+          token: resumeTokenRef.current,
+          type: 'transfer-complete',
+          payload: { at: Date.now() }
+        }).catch(() => undefined);
         setTimeout(() => {
           void releaseTransferSession({
             code: sessionKey,
@@ -1265,7 +1359,7 @@ export default function ReceiveFlow() {
             resumeToken: resumeTokenRef.current,
             purge: true
           });
-        }, 3000);
+        }, 60_000);
         return;
       }
       setPeerStatus('Connected — receiving...');
@@ -1527,11 +1621,21 @@ export default function ReceiveFlow() {
           if (missing.length > 0 || completedRef.current) return; // backup still racing
           completedRef.current = true;
           relayWatcherActiveRef.current = false;
-          if (relayStartedRef.current && sessionIdRef.current && resumeTokenRef.current) {
+          if (sessionIdRef.current && resumeTokenRef.current) {
+            // Confirm completion; never cancel the backup the sender may
+            // still be confirming through.
             void relayRequest(
               { code: sessionIdRef.current, role: 'receiver', token: resumeTokenRef.current },
-              'cancel'
+              'ack',
+              { ackedSeq: -1, complete: true }
             ).catch(() => undefined);
+            void sendSignal({
+              code: sessionIdRef.current,
+              role: 'receiver',
+              token: resumeTokenRef.current,
+              type: 'transfer-complete',
+              payload: { at: Date.now() }
+            }).catch(() => undefined);
           }
           recordTransferHistory(
             'received',
@@ -1544,12 +1648,14 @@ export default function ReceiveFlow() {
           setPeerStatus('Transfer complete');
           clearSessionSnapshot(STORAGE_KEY);
           const sessionKey = sessionIdRef.current || code;
-          void releaseTransferSession({
-            code: sessionKey,
-            receiverId: receiverIdRef.current,
-            resumeToken: resumeTokenRef.current,
-            purge: true
-          });
+          setTimeout(() => {
+            void releaseTransferSession({
+              code: sessionKey,
+              receiverId: receiverIdRef.current,
+              resumeToken: resumeTokenRef.current,
+              purge: true
+            });
+          }, 60_000);
           setToast({ id: Date.now().toString(), type: 'success', text: 'All files received.' });
         });
         return;
@@ -1687,7 +1793,10 @@ export default function ReceiveFlow() {
     buffer: ArrayBuffer,
     viaRelay = false
   ): Promise<void> {
-    if (stateRef.current !== 'transferring') return Promise.resolve();
+    if (completedRef.current || userCancelledRef.current) return Promise.resolve();
+    // Never silently drop a piece the caller will then acknowledge:
+    // a state race (preparing/connecting) must not lose bytes.
+    if (stateRef.current !== 'transferring') updateState('transferring');
 
     const task = writeChainRef.current.then(async () => {
       markProgress();
@@ -1791,55 +1900,38 @@ export default function ReceiveFlow() {
         lastUiRef.current = now;
       }
     });
-    writeChainRef.current = task.catch((cause) => {
-      failIncomingTransfer(controlChannel, dataChannel, cause instanceof Error ? cause : new Error('Could not save received data.'));
-      throw cause;
-    });
-    return writeChainRef.current;
+    // A failed write must not poison the chain for every later piece.
+    writeChainRef.current = task.catch(() => undefined);
+    return task;
   }
 
   function failIncomingTransfer(controlChannel: RTCDataChannel | null, dataChannel: RTCDataChannel | null, cause: Error) {
+    void controlChannel;
+    void dataChannel;
+    void cause;
     if (userCancelledRef.current || stateRef.current === 'failed' || stateRef.current === 'completed') return;
-    // Backup first: a direct-path failure is not terminal while the backup
-    // connection can still complete the transfer. Do not send error/cancel
-    // to the sender (that poisoned it into a terminal state) and do not
-    // kill the watcher.
-    if (
-      readSettings().allowRelayFallback &&
-      backupSessionRef.current &&
-      !canShowTerminalError({
-        backupAllowed: true,
-        backupStartedAt: backupStartedAtRef.current,
-        now: Date.now()
-      })
-    ) {
-      // Direct (or one backup attempt) failed: keep backup alive, never
-      // send cancel/error that poisons the sender, never terminal early.
-      setPeerStatus('Reconnecting...');
-      if (!relayStartedRef.current) requestBackup();
-      return;
-    }
-    if (controlChannel) {
-      sendControl(controlChannel, { kind: 'error', message: cause.message });
-    }
-    if (relayStartedRef.current) {
-      const sessionKey = sessionIdRef.current || code;
-      if (sessionKey && resumeTokenRef.current) {
-        void relayRequest(
-          { code: sessionKey, role: 'receiver', token: resumeTokenRef.current },
-          'cancel'
-        ).catch(() => undefined);
+    // Offline wait: a disconnect/stall/write hiccup is never terminal
+    // before the cap. Keep the watcher alive, ask sender to resume, and
+    // continue from the last acknowledged piece when it returns. Never
+    // send error/cancel that poisons the sender.
+    if (!backupStartedAtRef.current) backupStartedAtRef.current = Date.now();
+    if (!canShowTerminalError({
+      backupAllowed: true,
+      backupStartedAt: backupStartedAtRef.current,
+      now: Date.now()
+    })) {
+      setPeerStatus('Waiting for other device...');
+      if (backupSessionRef.current) {
+        if (!relayStartedRef.current) requestBackup();
+        else startRelayWatcher(backupSessionRef.current);
       }
-      relayStartedRef.current = false;
+      return;
     }
     relayWatcherActiveRef.current = false;
     cleanupConnection(false);
     setState('failed');
-    setError('Something went wrong. Please try again.');
-    setErrorReasons([
-      'Check that the receiving device has enough free storage',
-      'Keep both devices awake and connected, then re-enter the code to resume'
-    ]);
+    setError('The other device did not come back. Please ask for a new code.');
+    setErrorReasons(['Check both devices are online, then re-enter the code']);
   }
 
   function cancelTransfer() {

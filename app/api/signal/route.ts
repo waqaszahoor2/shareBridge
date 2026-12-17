@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { PeerRole, SignalMessage, SignalType } from '@/lib/types';
-import { enforceRateLimit, isSameOrigin, noStoreJson, normalizeSessionKey, SESSION_TTL_SECONDS } from '@/lib/server/security';
+import { enforceRateLimit, isSameOrigin, noStoreJson, normalizeSessionKey, ACTIVE_SESSION_TTL_SECONDS } from '@/lib/server/security';
 import { hasRedis, incrementWithTtl, pushSignal, readSignals, touch } from '@/lib/server/store';
 import { authenticateSignal } from '@/lib/server/signalAuth';
 import { emitSignal } from '@/lib/server/signalRealtime';
@@ -9,7 +9,7 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
-const allowedTypes = new Set<SignalType>(['offer', 'answer', 'ice', 'parallel-offer', 'parallel-answer', 'parallel-ice', 'relay-request']);
+const allowedTypes = new Set<SignalType>(['offer', 'answer', 'ice', 'parallel-offer', 'parallel-answer', 'parallel-ice', 'relay-request', 'transfer-complete']);
 
 type SignalBody = {
   action?: 'send' | 'poll';
@@ -130,7 +130,7 @@ async function handleSignal(request: Request) {
       return noStoreJson({ success: false, error: 'Invalid signal payload.' }, { status: 400 });
     }
 
-    const seq = await incrementWithTtl(`pb:sig_seq:${code}`, SESSION_TTL_SECONDS);
+    const seq = await incrementWithTtl(`pb:sig_seq:${code}`, ACTIVE_SESSION_TTL_SECONDS);
 
     const message: SignalMessage = {
       id: randomUUID(),
@@ -141,10 +141,10 @@ async function handleSignal(request: Request) {
     };
 
     const destination: PeerRole = role === 'sender' ? 'receiver' : 'sender';
-    await pushSignal(`pb:sig:${code}:${destination}`, JSON.stringify(message), SESSION_TTL_SECONDS);
+    await pushSignal(`pb:sig:${code}:${destination}`, JSON.stringify(message), ACTIVE_SESSION_TTL_SECONDS);
     // Keep the sequence counter alive as long as signaling is active;
     // otherwise it expires and seq resets, silently filtering new signals.
-    await touch([`pb:sig_seq:${code}`], SESSION_TTL_SECONDS);
+    await touch([`pb:sig_seq:${code}`], ACTIVE_SESSION_TTL_SECONDS);
     try {
       await emitSignal(code, destination, message);
     } catch (error) {

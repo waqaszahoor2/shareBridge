@@ -4,7 +4,7 @@ import {
   isSameOrigin,
   noStoreJson,
   normalizeSessionKey,
-  SESSION_TTL_SECONDS
+  ACTIVE_SESSION_TTL_SECONDS
 } from '@/lib/server/security';
 import { delMany, get, getMany, hasRedis, put } from '@/lib/server/store';
 import { authenticateSignal } from '@/lib/server/signalAuth';
@@ -86,7 +86,7 @@ async function loadMeta(code: string): Promise<RelayState | null> {
 
 async function saveMeta(code: string, meta: RelayState): Promise<void> {
   meta.updatedAt = Date.now();
-  await put(relayMetaKey(code), JSON.stringify(meta), SESSION_TTL_SECONDS);
+  await put(relayMetaKey(code), JSON.stringify(meta), ACTIVE_SESSION_TTL_SECONDS);
 }
 
 export async function POST(request: Request) {
@@ -150,6 +150,13 @@ export async function POST(request: Request) {
 
     if (action === 'state') {
       const meta = await loadMeta(code);
+      // Polling doubles as heartbeat: while either device waits (including
+      // waiting for the other to come back online) the session must not
+      // expire under it. Throttled by meta staleness.
+      if (!meta || Date.now() - meta.updatedAt > 60_000) {
+        if (meta) await saveMeta(code, meta);
+        await extendSessionTtl(code, session);
+      }
       return noStoreJson({ success: true, relay: publicState(meta) });
     }
 
@@ -172,7 +179,7 @@ export async function POST(request: Request) {
       }
 
       const existing = await loadMeta(code);
-      if (existing && existing.status !== 'cancelled' && existing.status !== 'complete') {
+      if (existing) {
         const sameKey =
           existing.senderPublicKey.x === body.senderPublicKey.x &&
           existing.senderPublicKey.y === body.senderPublicKey.y;
@@ -181,6 +188,12 @@ export async function POST(request: Request) {
             { success: false, error: 'Relay already offered with a different key.', code: 'RELAY_CONFLICT' },
             { status: 409 }
           );
+        }
+        if (existing.status === 'cancelled') {
+          // Revive after a disconnect/cancel race, preserving ackedSeq so
+          // resume continues exactly where it stopped.
+          existing.status = existing.receiverPublicKey ? 'accepted' : 'offered';
+          await saveMeta(code, existing);
         }
         await extendSessionTtl(code, session);
         return noStoreJson({ success: true, relay: publicState(existing) });
@@ -232,6 +245,22 @@ export async function POST(request: Request) {
             { status: 409 }
           );
         }
+        await extendSessionTtl(code, session);
+        return noStoreJson({ success: true, relay: publicState(meta) });
+      }
+      if (meta.status === 'cancelled' && meta.receiverPublicKey) {
+        const sameKey =
+          meta.receiverPublicKey.x === body.receiverPublicKey.x &&
+          meta.receiverPublicKey.y === body.receiverPublicKey.y;
+        if (!sameKey) {
+          return noStoreJson(
+            { success: false, error: 'Relay already accepted with a different key.', code: 'RELAY_CONFLICT' },
+            { status: 409 }
+          );
+        }
+        meta.status = 'accepted';
+        await saveMeta(code, meta);
+        await extendSessionTtl(code, session);
         return noStoreJson({ success: true, relay: publicState(meta) });
       }
       if (meta.status !== 'offered') {
@@ -293,7 +322,7 @@ export async function POST(request: Request) {
         return noStoreJson({ success: false, error: 'Invalid relay item.' }, { status: 400 });
       }
 
-      await put(relayItemKey(code, seq), JSON.stringify(item), SESSION_TTL_SECONDS);
+      await put(relayItemKey(code, seq), JSON.stringify(item), ACTIVE_SESSION_TTL_SECONDS);
       if (seq > meta.maxSeq) meta.maxSeq = seq;
       const stale = Date.now() - meta.updatedAt > 60_000;
       await saveMeta(code, meta);
@@ -312,6 +341,10 @@ export async function POST(request: Request) {
       const wanted: number[] = [];
       for (let seq = afterSeq + 1; seq <= Math.min(meta.maxSeq, afterSeq + 4); seq += 1) {
         wanted.push(seq);
+      }
+      if (Date.now() - meta.updatedAt > 60_000) {
+        await saveMeta(code, meta);
+        await extendSessionTtl(code, session);
       }
       const values = await getMany(wanted.map((seq) => relayItemKey(code, seq)));
       const items: RelayItem[] = [];

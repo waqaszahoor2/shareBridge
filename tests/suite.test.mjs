@@ -1053,7 +1053,7 @@ test('receiver can request backup and sender honours it; watcher survives direct
 });
 
 // Test 51: backup-first parallel + terminal error gating
-test('backup starts immediately in parallel; terminal error only after 90s backup retries', async () => {
+test('backup starts immediately; terminal error only after offline-wait cap', async () => {
   const policy = await import('../lib/client/fallbackPolicy.ts');
   const now = 2_000_000;
   assert.equal(policy.shouldStartBackupImmediately({
@@ -1070,25 +1070,82 @@ test('backup starts immediately in parallel; terminal error only after 90s backu
   assert.equal(policy.canShowTerminalError({ backupAllowed: true, backupStartedAt: now - 17_000, now }), false);
   assert.equal(policy.canShowTerminalError({ backupAllowed: true, backupStartedAt: 0, now }), false);
   assert.equal(policy.canShowTerminalError({ backupAllowed: true, backupStartedAt: now - 89_999, now }), false);
-  assert.equal(policy.canShowTerminalError({ backupAllowed: true, backupStartedAt: now - 90_000, now }), true);
-  assert.equal(policy.canShowTerminalError({ backupAllowed: false, backupStartedAt: now, now }), true);
+  assert.equal(policy.canShowTerminalError({ backupAllowed: true, backupStartedAt: now - 90_000, now }), false);
+  assert.equal(policy.canShowTerminalError({ backupAllowed: false, backupStartedAt: now, now }), false);
+  assert.equal(policy.canShowTerminalError({
+    backupAllowed: true, backupStartedAt: now - policy.OFFLINE_WAIT_CAP_MS, now
+  }), true);
 
   const send = await readFile(new URL('../components/SendFlow.tsx', import.meta.url), 'utf8');
   const receive = await readFile(new URL('../components/ReceiveFlow.tsx', import.meta.url), 'utf8');
   // Sender starts backup right after approval, in parallel (no direct teardown).
-  assert.ok(send.includes("startRelayFallback('Backup started in parallel', { parallel: true })"));
+  assert.ok(send.includes("startRelayFallback('Backup started', { parallel: true })"));
   assert.ok(send.includes('relayWorkerBridgeRef'));
   // Root-cause regression: direct send failure while backup runs must not
   // fall through to cleanupConnection/failed.
   const directCatch = send.slice(send.indexOf('Direct path lost/failed'));
-  assert.ok(directCatch.indexOf('return;') < directCatch.indexOf("setState('failed')"));
+  assert.ok(!directCatch.slice(0, 900).includes("setState('failed')"));
   // Receiver accepts backup without closing direct, separate worker, and
   // sendReady must not clobber transferring state or stop signaling.
   assert.ok(receive.includes('relayWorkerBridgeRef'));
   assert.ok(receive.includes('Parallel race: backup accepted even if direct channels opened'));
   assert.ok(!receive.includes("if (stopPollRef.current) {\n        stopPollRef.current();"));
   assert.ok(receive.includes("stateRef.current !== 'transferring'"));
-  // Receiver failure path is gated by the 90s terminal rule.
+  // Receiver failure path is gated by the offline-wait cap.
   const failBody = receive.slice(receive.indexOf('function failIncomingTransfer'));
   assert.ok(failBody.slice(0, 1200).includes('canShowTerminalError'));
+});
+
+
+// Test 52: offline wait/resume + backup-only + completion confirmation
+test('offline device waits and resumes; backup-only; 100% is not failure', async () => {
+  const policy = await import('../lib/client/fallbackPolicy.ts');
+  const now = 3_000_000;
+  // No terminal error on disconnect/stall before the 6h cap, either setting.
+  for (const elapsed of [0, 17_000, 90_000, 3_600_000]) {
+    assert.equal(policy.canShowTerminalError({ backupAllowed: true, backupStartedAt: now - elapsed, now }), false);
+    assert.equal(policy.canShowTerminalError({ backupAllowed: false, backupStartedAt: now - elapsed, now }), false);
+  }
+  assert.equal(policy.offlineWaitExpired(now - policy.OFFLINE_WAIT_CAP_MS, now), true);
+  assert.equal(policy.BACKUP_OFFER_WAIT_MS, policy.OFFLINE_WAIT_CAP_MS);
+  assert.ok(policy.nextReconnectDelayMs(0) < policy.nextReconnectDelayMs(3));
+  assert.ok(policy.nextReconnectDelayMs(99) <= 30_000);
+  assert.equal(policy.heartbeatDue(0, now), true);
+  assert.equal(policy.heartbeatDue(now, now + 1_000), false);
+  // Completion: acked final, relay complete, or session purged after put.
+  assert.equal(policy.completionConfirmed({ ackedSeq: 3, finalSeq: 3 }), true);
+  assert.equal(policy.completionConfirmed({ ackedSeq: 1, finalSeq: 3, relayStatus: 'complete' }), true);
+  assert.equal(policy.completionConfirmed({ ackedSeq: 1, finalSeq: 3, sessionGone: true }), true);
+  assert.equal(policy.completionConfirmed({ ackedSeq: 1, finalSeq: 3 }), false);
+  assert.equal(policy.resumeNextSeq(3), 4);
+
+  const send = await readFile(new URL('../components/SendFlow.tsx', import.meta.url), 'utf8');
+  const receive = await readFile(new URL('../components/ReceiveFlow.tsx', import.meta.url), 'utf8');
+  // Backup-only by default on both sides; separate persisted backup key
+  // (shared-key overwrite delivered zero bytes in live test 526-969).
+  assert.ok(send.includes('Backup-only by default'));
+  assert.ok(receive.includes('Backup-only by default'));
+  assert.ok(send.includes('relayEcdhPairRef'));
+  assert.ok(send.includes('generatePersistableEcdhKeyPair'));
+  assert.ok(receive.includes('generatePersistableEcdhKeyPair'));
+  assert.ok(!send.includes('ecdhPairRef.current.privateKey,\n      remotePub'));
+  // Waiting/resuming status + heartbeat/online listeners both sides.
+  for (const src of [send, receive]) {
+    assert.ok(src.includes('Waiting for other device...'));
+    assert.ok(src.includes('Resuming...'));
+    assert.ok(src.includes("addEventListener('online'"));
+    assert.ok(src.includes('HEARTBEAT_MS'));
+    assert.ok(src.includes('transfer-complete'));
+  }
+  // Receiver never drops+acks a piece on a state race; write chain unpoisoned.
+  assert.ok(!receive.includes("if (stateRef.current !== 'transferring') return Promise.resolve();"));
+  assert.ok(receive.includes('writeChainRef.current = task.catch(() => undefined);'));
+  // Server: active TTL + heartbeat extension + revive preserving ackedSeq.
+  const security = await readFile(new URL('../lib/server/security.ts', import.meta.url), 'utf8');
+  const sessionKeys = await readFile(new URL('../lib/server/sessionKeys.ts', import.meta.url), 'utf8');
+  const relayRoute = await readFile(new URL('../app/api/relay/route.ts', import.meta.url), 'utf8');
+  assert.ok(security.includes('ACTIVE_SESSION_TTL_SECONDS = 6 * 60 * 60'));
+  assert.ok(sessionKeys.includes('ACTIVE_SESSION_TTL_SECONDS'));
+  assert.ok(relayRoute.includes('Revive after a disconnect/cancel race, preserving ackedSeq'));
+  assert.ok(relayRoute.includes('Polling doubles as heartbeat'));
 });

@@ -118,6 +118,42 @@ export async function generateEcdhKeyPair(): Promise<CryptoKeyPair> {
   );
 }
 
+/**
+ * Extractable pair for the backup path only, so it can be persisted in
+ * session storage and survive a tab reload: the server rejects a
+ * different key once the backup is offered/accepted, so a fresh pair
+ * after reload would break resume. Stored alongside the session token
+ * and join secret, which already live in session storage.
+ */
+export async function generatePersistableEcdhKeyPair(): Promise<CryptoKeyPair> {
+  return globalThis.crypto.subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-256' },
+    true,
+    ['deriveBits']
+  );
+}
+
+export async function exportPrivateKeyJwk(privateKey: CryptoKey): Promise<JsonWebKey> {
+  return globalThis.crypto.subtle.exportKey('jwk', privateKey);
+}
+
+export async function importEcdhKeyPair(
+  publicJwk: JsonWebKey,
+  privateJwk: JsonWebKey
+): Promise<CryptoKeyPair> {
+  const [publicKey, privateKey] = await Promise.all([
+    importEcdhPublicKey(publicJwk),
+    globalThis.crypto.subtle.importKey(
+      'jwk',
+      privateJwk,
+      { name: 'ECDH', namedCurve: 'P-256' },
+      true,
+      ['deriveBits']
+    )
+  ]);
+  return { publicKey, privateKey };
+}
+
 export async function exportPublicKeyJwk(publicKey: CryptoKey): Promise<JsonWebKey> {
   return globalThis.crypto.subtle.exportKey('jwk', publicKey);
 }

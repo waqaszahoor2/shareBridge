@@ -4,6 +4,7 @@ import {
   noStoreJson,
   normalizeSessionKey,
   safeSecretEquals,
+  ACTIVE_SESSION_TTL_SECONDS,
   SESSION_TTL_SECONDS
 } from '@/lib/server/security';
 import { del, get, hasRedis, put } from '@/lib/server/store';
@@ -140,7 +141,7 @@ export async function POST(request: Request) {
       }
       session.status = 'approved';
       session.updatedAt = Date.now();
-      await put(sessionKey(code), JSON.stringify(session), SESSION_TTL_SECONDS);
+      await put(sessionKey(code), JSON.stringify(session), ACTIVE_SESSION_TTL_SECONDS);
       await extendSessionTtl(code, session);
       return noStoreJson({ success: true, status: 'approved' });
     }
@@ -174,7 +175,7 @@ export async function POST(request: Request) {
       }
       session.status = newStatus;
       session.updatedAt = Date.now();
-      await put(sessionKey(code), JSON.stringify(session), SESSION_TTL_SECONDS);
+      await put(sessionKey(code), JSON.stringify(session), ACTIVE_SESSION_TTL_SECONDS);
       await extendSessionTtl(code, session);
       return noStoreJson({ success: true, status: newStatus });
     }

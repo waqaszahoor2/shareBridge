@@ -2,7 +2,10 @@ import 'server-only';
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { incrementWithTtl } from './store';
 
-export const SESSION_TTL_SECONDS = 10 * 60; // 10 minutes
+export const SESSION_TTL_SECONDS = 10 * 60; // 10 minutes to join/approve
+/** Approved/transferring sessions wait for an offline device to return:
+ * heartbeat-extended to this generous cap instead of dying at 10 minutes. */
+export const ACTIVE_SESSION_TTL_SECONDS = 6 * 60 * 60; // 6 hours
 export const PROVISIONAL_CLAIM_TTL_SECONDS = 45; // 45 seconds provisional window
 
 export function createCode(): string {

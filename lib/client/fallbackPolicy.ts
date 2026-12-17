@@ -16,8 +16,19 @@ export const PROGRESS_STALL_MS = 20_000;
 /** Grace period after a disconnect before switching to the backup path. */
 export const DISCONNECT_GRACE_MS = 8_000;
 
+/**
+ * Offline-wait cap: if one device goes offline, the other waits and
+ * auto-resumes from the last acknowledged offset when it returns. Only
+ * after this generous cap (or explicit user cancel) may a terminal
+ * error show. Server TTLs are heartbeat-extended to match (6 hours).
+ */
+export const OFFLINE_WAIT_CAP_MS = 6 * 60 * 60_000;
+
 /** How long the receiver waits for a backup offer before giving up. */
-export const BACKUP_OFFER_WAIT_MS = 90_000;
+export const BACKUP_OFFER_WAIT_MS = OFFLINE_WAIT_CAP_MS;
+
+/** Session heartbeat cadence while waiting/transferring. */
+export const HEARTBEAT_MS = 30_000;
 
 /** How often the receiver re-asks the sender for the backup path. */
 export const BACKUP_REQUEST_REPEAT_MS = 10_000;
@@ -100,8 +111,39 @@ export function resumeNextSeq(ackedSeq: number | null | undefined): number {
   return (typeof ackedSeq === 'number' && Number.isSafeInteger(ackedSeq) ? ackedSeq : -1) + 1;
 }
 
-/** Minimum time backup retries must run before any terminal error shows. */
-export const TERMINAL_ERROR_MIN_MS = 90_000;
+/** Minimum time retries must run before any terminal error shows. */
+export const TERMINAL_ERROR_MIN_MS = OFFLINE_WAIT_CAP_MS;
+
+/** True once the offline-wait cap has fully elapsed. */
+export function offlineWaitExpired(startedAt: number, now: number): boolean {
+  return Boolean(startedAt) && now - startedAt >= OFFLINE_WAIT_CAP_MS;
+}
+
+/** Backoff for reconnect loops while the other device is offline. */
+export function nextReconnectDelayMs(attempt: number): number {
+  return Math.min(30_000, 1_000 * 2 ** Math.min(Math.max(attempt, 0), 5));
+}
+
+/** Heartbeat is due when the last successful one is older than HEARTBEAT_MS. */
+export function heartbeatDue(lastHeartbeatAt: number, now: number): boolean {
+  return !lastHeartbeatAt || now - lastHeartbeatAt >= HEARTBEAT_MS;
+}
+
+/**
+ * Sender completion is confirmed when the receiver acked the final piece,
+ * marked the relay complete, or purged the session after acknowledging
+ * (session-gone after all pieces were put can only mean it finished).
+ */
+export function completionConfirmed(input: {
+  ackedSeq: number;
+  finalSeq: number;
+  relayStatus?: string | null;
+  sessionGone?: boolean;
+}): boolean {
+  if (input.relayStatus === 'complete') return true;
+  if (input.finalSeq >= 0 && input.ackedSeq >= input.finalSeq) return true;
+  return Boolean(input.sessionGone && input.finalSeq >= 0);
+}
 
 /**
  * Backup-first: once approved, the encrypted backup starts immediately in
@@ -120,9 +162,11 @@ export function shouldStartBackupImmediately(input: {
 }
 
 /**
- * Terminal "Interrupted" may only show after backup retries are exhausted
- * (>= TERMINAL_ERROR_MIN_MS of trying). A direct-path failure at ~15s,
- * while the backup is untried or still running, is never terminal.
+ * Terminal "Interrupted" may only show after the offline-wait cap: if one
+ * device is offline the other waits and resumes where it stopped. A
+ * disconnect/stall at any earlier point is never terminal, whether or
+ * not the backup setting is on. Explicit user cancel is handled by the
+ * callers, not here.
  */
 export function canShowTerminalError(input: {
   backupAllowed: boolean;
@@ -130,8 +174,7 @@ export function canShowTerminalError(input: {
   now: number;
   backupExhausted?: boolean;
 }): boolean {
-  if (!input.backupAllowed) return true;
-  if (input.backupExhausted) return true;
-  if (!input.backupStartedAt) return false;
-  return input.now - input.backupStartedAt >= TERMINAL_ERROR_MIN_MS;
+  void input.backupAllowed;
+  void input.backupExhausted;
+  return offlineWaitExpired(input.backupStartedAt, input.now);
 }

@@ -1,5 +1,5 @@
 import 'server-only';
-import { PROVISIONAL_CLAIM_TTL_SECONDS, SESSION_TTL_SECONDS } from './security';
+import { ACTIVE_SESSION_TTL_SECONDS, PROVISIONAL_CLAIM_TTL_SECONDS, SESSION_TTL_SECONDS } from './security';
 import { delMany, get, touch } from './store';
 import type { RelayState } from '@/lib/relay/protocol';
 
@@ -37,14 +37,34 @@ export async function extendSessionTtl(
     relayMetaKey(code)
   ];
   if (session?.shortCode) keys.push(shortKey(session.shortCode));
-  await touch(keys, SESSION_TTL_SECONDS);
-  // The receiver claim stays provisional until approval: heartbeats keep it
-  // alive while the receiver is present, but an abandoned claim frees the
-  // code within PROVISIONAL_CLAIM_TTL_SECONDS of the last heartbeat.
+  // Approved/transferring: wait for an offline device to return (6h cap,
+  // heartbeat-extended). Before approval the code itself lives 10 minutes.
   const approved = ['approved', 'signaling', 'connected', 'transferring'].includes(
     session?.status || ''
   );
-  await touch([receiverKey(code)], approved ? SESSION_TTL_SECONDS : PROVISIONAL_CLAIM_TTL_SECONDS);
+  const ttl = approved ? ACTIVE_SESSION_TTL_SECONDS : SESSION_TTL_SECONDS;
+  await touch(keys, ttl);
+  // The receiver claim stays provisional until approval: heartbeats keep it
+  // alive while the receiver is present, but an abandoned claim frees the
+  // code within PROVISIONAL_CLAIM_TTL_SECONDS of the last heartbeat.
+  await touch([receiverKey(code)], approved ? ACTIVE_SESSION_TTL_SECONDS : PROVISIONAL_CLAIM_TTL_SECONDS);
+  if (approved) {
+    // Unacknowledged relay pieces must survive the offline wait too.
+    // The ack window bounds how many can exist, so this sweep is small.
+    try {
+      const raw = await get(relayMetaKey(code));
+      if (raw) {
+        const meta = JSON.parse(raw) as Partial<RelayState>;
+        const acked = typeof meta.ackedSeq === 'number' ? meta.ackedSeq : -1;
+        const max = typeof meta.maxSeq === 'number' ? meta.maxSeq : -1;
+        const itemKeys: string[] = [];
+        for (let seq = acked + 1; seq <= Math.min(max, acked + 64); seq += 1) {
+          itemKeys.push(relayItemKey(code, seq));
+        }
+        if (itemKeys.length) await touch(itemKeys, ACTIVE_SESSION_TTL_SECONDS);
+      }
+    } catch {}
+  }
 }
 
 /** Delete relay metadata and any unacknowledged relay items for a session. */

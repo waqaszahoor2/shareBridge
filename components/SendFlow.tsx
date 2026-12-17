@@ -25,7 +25,11 @@ import {
 import { sendControl } from '@/lib/webrtc/dataChannel';
 import {
   canShowTerminalError,
+  completionConfirmed,
   DISCONNECT_GRACE_MS,
+  HEARTBEAT_MS,
+  nextReconnectDelayMs,
+  OFFLINE_WAIT_CAP_MS,
   shouldStartBackupImmediately,
   shouldSwitchToBackup
 } from '@/lib/client/fallbackPolicy';
@@ -53,9 +57,12 @@ import { TransferWorkerBridge } from '@/lib/webrtc/workerBridge';
 import {
   deriveDiscoveryHash,
   deriveSessionAesKey,
+  exportPrivateKeyJwk,
   exportPublicKeyJwk,
   generateEcdhKeyPair,
+  generatePersistableEcdhKeyPair,
   generateSessionSecret,
+  importEcdhKeyPair,
   importEcdhPublicKey
 } from '@/lib/crypto/sessionCrypto';
 import {
@@ -162,6 +169,12 @@ export default function SendFlow() {
   // Separate crypto worker for the backup path: sharing one worker meant
   // direct-path cleanup/key changes killed the backup mid-transfer.
   const relayWorkerBridgeRef = useRef<TransferWorkerBridge | null>(null);
+  // Backup key pair is separate from the direct pair: sharing one ref let
+  // the direct handshake overwrite it after the backup offer, so backup
+  // pieces were encrypted with a key the receiver could not derive and
+  // zero bytes arrived. Persisted so reload resumes with the same key.
+  const relayEcdhPairRef = useRef<CryptoKeyPair | null>(null);
+  const lastHeartbeatRef = useRef(0);
 
   function markProgress() {
     lastProgressRef.current = Date.now();
@@ -191,6 +204,61 @@ export default function SendFlow() {
         void startRelayFallback('Direct transfer stalled');
       }
     }, 2_000);
+  }
+
+  /** Idempotent completion from any confirmation: backup ack, receiver
+   * 'transfer-complete' signal, or direct saved-all. Never purges the
+   * session immediately: the other path may still be confirming. */
+  function completeSenderTransfer() {
+    if (completedRef.current || userCancelledRef.current) return;
+    completedRef.current = true;
+    try { channelRef.current?.close(); } catch {}
+    try { controlChannelRef.current?.close(); } catch {}
+    try { pcRef.current?.close(); } catch {}
+    recordTransferHistory(
+      'sent',
+      getActiveManifestFiles(),
+      transferStartedAtRef.current ? Date.now() - transferStartedAtRef.current : 0
+    );
+    updateState('completed');
+    setPeerStatus('Transfer complete');
+    setEta(0);
+    clearSessionSnapshot(SENDER_STORAGE_KEY);
+    setToast({ id: Date.now().toString(), type: 'success', text: 'All files sent successfully.' });
+    setIsApproving(false);
+    const sessionKey = sessionIdRef.current || codeRef.current;
+    if (sessionKey && sessionTokenRef.current) {
+      setTimeout(() => {
+        void fetch('/api/session/release', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: sessionKey, token: sessionTokenRef.current, purge: true })
+        }).catch(() => undefined);
+      }, 30_000);
+    }
+  }
+
+  /** Persist session + backup key so a reload resumes where it stopped. */
+  async function persistSenderSnapshot() {
+    try {
+      const stored = readSessionSnapshot(SENDER_STORAGE_KEY);
+      const base = stored ? JSON.parse(stored) : {};
+      const pair = relayEcdhPairRef.current;
+      writeSessionSnapshot(
+        SENDER_STORAGE_KEY,
+        JSON.stringify({
+          ...base,
+          code: codeRef.current,
+          sessionId: sessionIdRef.current,
+          sessionSecret: sessionSecretRef.current,
+          token: sessionTokenRef.current,
+          files: getActiveManifestFiles(),
+          expiresAt: Date.now() + OFFLINE_WAIT_CAP_MS,
+          relayPublicKey: pair ? await exportPublicKeyJwk(pair.publicKey) : base.relayPublicKey,
+          relayPrivateKey: pair ? await exportPrivateKeyJwk(pair.privateKey) : base.relayPrivateKey
+        })
+      );
+    } catch {}
   }
 
   function scheduleBackupAfterDisconnect() {
@@ -228,7 +296,7 @@ export default function SendFlow() {
     const update = () => {
       const remaining = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
       setSecondsLeft(remaining);
-      if (remaining === 0 && !relayStartedRef.current && (stateRef.current === 'waiting-for-receiver' || stateRef.current === 'connecting' || stateRef.current === 'waiting-for-sender-approval')) {
+      if (remaining === 0 && Date.now() - lastHeartbeatRef.current > HEARTBEAT_MS * 3 && !relayStartedRef.current && !sessionAlreadyApprovedRef.current && (stateRef.current === 'waiting-for-receiver' || stateRef.current === 'connecting' || stateRef.current === 'waiting-for-sender-approval')) {
         cleanupConnection();
         setState('expired');
         setPeerStatus('Transfer code expired');
@@ -241,6 +309,54 @@ export default function SendFlow() {
     const timer = setInterval(update, 1000);
     return () => clearInterval(timer);
   }, [expiresAt]);
+
+  // Heartbeat + reconnect: while waiting/transferring, keep the session
+  // alive server-side and resume immediately when this device comes back
+  // online or the tab becomes visible. The other device may be offline:
+  // we wait, we do not fail.
+  useEffect(() => {
+    if (!code) return;
+    let active = true;
+    const heartbeat = async () => {
+      const sessionKey = sessionIdRef.current || codeRef.current;
+      if (!sessionKey || !sessionTokenRef.current || completedRef.current || userCancelledRef.current) return;
+      try {
+        const result = await getSessionStatus({ code: sessionKey, role: 'sender', token: sessionTokenRef.current });
+        lastHeartbeatRef.current = Date.now();
+        setExpiresAt(Date.now() + OFFLINE_WAIT_CAP_MS);
+        if (result.status === 'completed') completeSenderTransfer();
+      } catch {
+        if (!completedRef.current && stateRef.current === 'transferring') {
+          setPeerStatus('Waiting for other device...');
+        }
+      }
+    };
+    const onOnline = () => {
+      void heartbeat();
+      if (
+        sessionAlreadyApprovedRef.current &&
+        !relayStartedRef.current &&
+        !completedRef.current &&
+        readSettings().allowRelayFallback
+      ) {
+        setPeerStatus('Resuming...');
+        void startRelayFallback('Back online', { parallel: true });
+      }
+    };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') onOnline();
+    };
+    const timer = setInterval(() => { if (active) void heartbeat(); }, HEARTBEAT_MS);
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [code]);
 
   useEffect(() => {
     prefetchIceServers();
@@ -279,6 +395,8 @@ export default function SendFlow() {
             token: string;
             files: FileMeta[];
             expiresAt: number;
+            relayPublicKey?: JsonWebKey;
+            relayPrivateKey?: JsonWebKey;
           };
           if (parsed.code && parsed.token && parsed.expiresAt > Date.now()) {
             void restoreSenderSession(parsed);
@@ -304,7 +422,15 @@ export default function SendFlow() {
     token: string;
     files: FileMeta[];
     expiresAt: number;
+    relayPublicKey?: JsonWebKey;
+    relayPrivateKey?: JsonWebKey;
   }) {
+    if (parsed.relayPublicKey && parsed.relayPrivateKey) {
+      relayEcdhPairRef.current = await importEcdhKeyPair(
+        parsed.relayPublicKey,
+        parsed.relayPrivateKey
+      ).catch(() => null);
+    }
     const sessionKey = parsed.sessionId || parsed.code;
     let status = '';
     try {
@@ -337,7 +463,7 @@ export default function SendFlow() {
       setSessionSecret(parsed.sessionSecret);
     }
     sessionTokenRef.current = parsed.token;
-    setExpiresAt(parsed.expiresAt);
+    setExpiresAt(Date.now() + OFFLINE_WAIT_CAP_MS);
     // File objects do not survive a reload; placeholders carry the metadata
     // until the user re-selects the same files (matched by name + size).
     setSelected(parsed.files.map((meta) => ({ file: new File([], meta.name, { type: meta.type }), meta })));
@@ -478,6 +604,10 @@ export default function SendFlow() {
   }
 
   async function handleSignal(message: SignalMessage) {
+    if (message.type === 'transfer-complete') {
+      completeSenderTransfer();
+      return;
+    }
     if (message.type === 'relay-request') {
       // Receiver sees a stalled/broken direct path: switch to backup.
       if (readSettings().allowRelayFallback) {
@@ -549,6 +679,7 @@ export default function SendFlow() {
     cancelledRef.current = false;
     userCancelledRef.current = false;
     relayStartedRef.current = false;
+    relayEcdhPairRef.current = null;
     completedRef.current = false;
     backupStartedAtRef.current = 0;
     relayAcceptedRef.current = false;
@@ -689,8 +820,11 @@ export default function SendFlow() {
       setState('connecting');
       setPeerStatus('Connecting...');
 
-      // Backup-first: start the encrypted backup NOW, in parallel with
-      // the direct attempt below. Direct success is a bonus, never a gate.
+      // Backup-only by default: parallel direct/backup races repeatedly
+      // broke delivery (shared key overwrite, completion purge races,
+      // receiver manifest with zero bytes). Reliability over speed: the
+      // encrypted backup is the path; direct runs only if the user turned
+      // the backup setting off.
       if (shouldStartBackupImmediately({
         backupAllowed: readSettings().allowRelayFallback,
         approved: true,
@@ -698,7 +832,17 @@ export default function SendFlow() {
         userCancelled: userCancelledRef.current,
         completed: completedRef.current
       })) {
-        void startRelayFallback('Backup started in parallel', { parallel: true });
+        sessionAlreadyApprovedRef.current = true;
+        // Still listen for receiver signals (transfer-complete, relay-request).
+        stopPollRef.current = startSignalSubscription(
+          { code: sessionKey, role: 'sender', token: sessionTokenRef.current },
+          handleSignal,
+          () => { if (!completedRef.current) setPeerStatus('Waiting for other device...'); }
+        );
+        void persistSenderSnapshot();
+        void startRelayFallback('Backup started', { parallel: true });
+        setIsApproving(false);
+        return;
       }
 
       const workerBridge = new TransferWorkerBridge();
@@ -723,10 +867,8 @@ export default function SendFlow() {
           // to the encrypted relay instead of failing after 90 seconds.
           void startRelayFallback('Connection timed out');
         } else {
-          cleanupConnection();
-          setState('failed');
-          setError('Connection timed out. Please try again.');
-          setErrorReasons(isRelayDisabledErrorReasons());
+          // Backup off: still wait for the other device, never terminal.
+          setPeerStatus('Waiting for other device...');
         }
       }, relayAllowed ? 15_000 : 90_000);
 
@@ -829,10 +971,8 @@ export default function SendFlow() {
               setPeerStatus('Network changed — reconnecting...');
               void startRelayFallback('Connection failed');
             } else {
-              cleanupConnection();
-              setState('failed');
-              setError('Connection interrupted. Please try again.');
-              setErrorReasons(isRelayDisabledErrorReasons());
+              setPeerStatus('Waiting for other device...');
+              void triggerIceRestart();
             }
           }
         }
@@ -886,12 +1026,7 @@ export default function SendFlow() {
           void startRelayFallback('Transfer channel closed');
           return;
         }
-        if (!cancelledRef.current) {
-          cleanupConnection();
-          updateState('failed');
-          setPeerStatus('Connection closed');
-          setError('The connection closed before the transfer completed.');
-        }
+        setPeerStatus('Waiting for other device...');
       };
       controlChannel.onclose = handleChannelClose;
       dataChannel.onclose = handleChannelClose;
@@ -905,9 +1040,7 @@ export default function SendFlow() {
           void startRelayFallback('Transfer channel error');
           return;
         }
-        cleanupConnection();
-        updateState('failed');
-        setError('Connection interrupted. Please try again.');
+        setPeerStatus('Waiting for other device...');
       };
       controlChannel.onerror = handleChannelError;
       dataChannel.onerror = handleChannelError;
@@ -947,12 +1080,12 @@ export default function SendFlow() {
         if (!relayStartedRef.current) void startRelayFallback('Direct setup failed', { parallel: true });
         return;
       }
-      if (!cancelledRef.current) {
-        cleanupConnection();
-        setState('failed');
-        setError('Could not start the transfer. Please try again.');
-        setErrorReasons(['Check your internet connection and try again.']);
-      }
+      // Offline during setup: wait and retry approval automatically.
+      manifestSentRef.current = false;
+      setPeerStatus('Waiting for other device...');
+      setTimeout(() => {
+        if (!userCancelledRef.current && !completedRef.current) void approveReceiver();
+      }, 5_000);
     }
   }
 
@@ -995,37 +1128,37 @@ export default function SendFlow() {
     setIceRoute('server-relay');
     if (!completedRef.current) setPeerStatus('Connecting...');
     console.info('[ShareBridge] Backup connection:', reason);
-    // Retry until the terminal-error deadline: a backup failure in the
-    // first seconds (offer raced approval/network change) is not final.
+    // Offline wait: retry until the generous cap. If the other device is
+    // offline we wait for it to return and resume from the last
+    // acknowledged piece; a disconnect is never terminal before the cap.
+    let attempt = 0;
     for (;;) {
       try {
         await runRelaySend();
         return;
       } catch (cause) {
         if (userCancelledRef.current || completedRef.current) return;
-        const exhausted = canShowTerminalError({
+        if (canShowTerminalError({
           backupAllowed: true,
           backupStartedAt: backupStartedAtRef.current,
           now: Date.now()
-        });
-        if (exhausted) {
+        })) {
           relayStartedRef.current = false;
           cleanupConnection();
           updateState('failed');
           setPeerStatus('Connection interrupted');
-          setError('Connection interrupted. Please try again.');
-          setErrorReasons([
-            'Keep both devices online and try again',
-            'Check that the receiver still has the transfer open'
-          ]);
+          setError('The other device did not come back. Please create a new transfer.');
+          setErrorReasons(['Keep both devices online and try again']);
           return;
         }
         // Re-offer with the same key is idempotent; if the receiver had
         // accepted, its watcher re-accepts and resumes by acked sequence.
         relayAcceptedRef.current = false;
-        setPeerStatus('Reconnecting...');
-        await sleep(2_000);
+        setPeerStatus(attempt > 2 ? 'Waiting for other device...' : 'Reconnecting...');
+        attempt += 1;
+        await sleep(nextReconnectDelayMs(attempt));
         if (userCancelledRef.current || completedRef.current) return;
+        setPeerStatus('Resuming...');
       }
     }
   }
@@ -1041,10 +1174,11 @@ export default function SendFlow() {
     if (!relayWorkerBridgeRef.current) relayWorkerBridgeRef.current = new TransferWorkerBridge();
     const workerBridge = relayWorkerBridgeRef.current;
 
-    if (!ecdhPairRef.current) {
-      ecdhPairRef.current = await generateEcdhKeyPair();
+    if (!relayEcdhPairRef.current) {
+      relayEcdhPairRef.current = await generatePersistableEcdhKeyPair();
+      void persistSenderSnapshot();
     }
-    const pubJwk = await exportPublicKeyJwk(ecdhPairRef.current.publicKey);
+    const pubJwk = await exportPublicKeyJwk(relayEcdhPairRef.current.publicKey);
     const identity = localIdentityRef.current;
     const signature = identity
       ? await signDeviceChallenge(identity.ecdsaPrivateKey, JSON.stringify(pubJwk)).catch(() => undefined)
@@ -1066,13 +1200,16 @@ export default function SendFlow() {
     );
 
     let relay = offered.relay;
-    const acceptDeadline = Date.now() + 5 * 60_000;
+    const acceptDeadline = (backupStartedAtRef.current || Date.now()) + OFFLINE_WAIT_CAP_MS;
+    let acceptWaits = 0;
     while (!relay?.receiverPublicKey) {
       if (isCancelled()) throw new Error('Transfer cancelled.');
-      if (relay?.status === 'cancelled') throw new Error('Receiver cancelled the transfer.');
+      if (relay?.status === 'cancelled') throw new Error('Backup was cancelled; re-offering.');
       if (Date.now() > acceptDeadline) {
-        throw new Error('Receiver did not connect. Ask them to keep the receive page open and try again.');
+        throw new Error('The other device did not come back.');
       }
+      acceptWaits += 1;
+      if (acceptWaits > 20) setPeerStatus('Waiting for other device...');
       await sleep(700);
       const result = await withRelayRetry(() => relayState(credentials), {
         isCancelled,
@@ -1085,7 +1222,7 @@ export default function SendFlow() {
     relayAcceptedRef.current = true;
     const remotePub = await importEcdhPublicKey(relay.receiverPublicKey);
     const aesKey = await deriveSessionAesKey(
-      ecdhPairRef.current.privateKey,
+      relayEcdhPairRef.current.privateKey,
       remotePub,
       sessionSecretRef.current || undefined
     );
@@ -1144,7 +1281,7 @@ export default function SendFlow() {
         onRetry: () => setPeerStatus('Network interrupted — reconnecting...')
       });
       if (!result.relay) throw new Error('This transfer code has expired. Please create a new transfer.');
-      if (result.relay.status === 'cancelled') throw new Error('Receiver cancelled the transfer.');
+      if (result.relay.status === 'cancelled') throw new Error('Backup was cancelled; re-offering.');
       ackedSeq = Math.max(ackedSeq, result.relay.ackedSeq);
       return result.relay;
     };
@@ -1263,43 +1400,32 @@ export default function SendFlow() {
     await putItem({ kind: 'event', event: { kind: 'all-complete' } });
     const finalSeq = seq - 1;
     setPeerStatus('Almost done...');
-    const ackDeadline = Date.now() + 10 * 60_000;
-    while (ackedSeq < finalSeq) {
+    // Wait for the receiver to confirm verified receipt. 100% sent is not
+    // a failure: if the receiver goes offline here we keep waiting and
+    // re-check; session-gone after all pieces were put means it acked and
+    // purged. Only the offline-wait cap ends this.
+    const ackDeadline = (backupStartedAtRef.current || Date.now()) + OFFLINE_WAIT_CAP_MS;
+    while (!completionConfirmed({ ackedSeq, finalSeq })) {
       if (isCancelled()) throw new Error('Transfer cancelled.');
       if (Date.now() > ackDeadline) {
-        throw new Error('Receiver did not confirm. Please try again.');
+        throw new Error('The other device did not come back.');
       }
       await sleep(600);
       try {
         const current = await refreshAcked();
-        if (current.status === 'complete') break;
+        if (completionConfirmed({ ackedSeq, finalSeq, relayStatus: current.status })) break;
+        setPeerStatus('Waiting for other device...');
       } catch (err) {
-        // Receiver purges the session right after acknowledging completion;
-        // a vanished session at this point means it finished.
+        const gone =
+          err instanceof RelayRequestError &&
+          (err.code === 'SESSION_NOT_FOUND' || err.status === 401 || err.status === 404);
+        if (completionConfirmed({ ackedSeq, finalSeq, sessionGone: gone })) break;
         if (err instanceof Error && err.message.includes('expired')) break;
         throw err;
       }
     }
-
-    if (completedRef.current) return;
-    completedRef.current = true;
-    // Backup won: cancel the direct loser cleanly.
-    try { channelRef.current?.close(); } catch {}
-    try { controlChannelRef.current?.close(); } catch {}
-    try { pcRef.current?.close(); } catch {}
-    recordTransferHistory('sent', manifestFiles, Date.now() - transferStartedAtRef.current);
-    updateState('completed');
-    setPeerStatus('Transfer complete');
     setSentBytes(relayTotal);
-    setEta(0);
-    clearSessionSnapshot(SENDER_STORAGE_KEY);
-    void fetch('/api/session/release', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code: sessionKey, token: sessionTokenRef.current, purge: true })
-    }).catch(() => undefined);
-    setToast({ id: Date.now().toString(), type: 'success', text: 'All files sent successfully.' });
-    setIsApproving(false);
+    completeSenderTransfer();
   }
 
   async function handleSenderControlMessage(controlChannel: RTCDataChannel, raw: string) {
@@ -1381,9 +1507,7 @@ export default function SendFlow() {
             setPeerStatus('Connecting...');
             if (!relayStartedRef.current) void startRelayFallback('Direct manifest failed', { parallel: true });
           } else {
-            cleanupConnection();
-            updateState('failed');
-            setError('Could not send the approved file list to the receiver.');
+            setPeerStatus('Waiting for other device...');
           }
         }
         return;
@@ -1411,14 +1535,7 @@ export default function SendFlow() {
           if (!relayStartedRef.current) void startRelayFallback('Receiver reported a problem', { parallel: true });
           return;
         }
-        cancelledRef.current = true;
-        cleanupConnection();
-        updateState('failed');
-        setError('The receiver could not save the file.');
-        setErrorReasons([
-          'Check available storage on the receiving device',
-          'Retry the transfer after confirming the receiver can save large files'
-        ]);
+        setPeerStatus('Waiting for other device...');
         return;
       }
 
@@ -1514,32 +1631,7 @@ export default function SendFlow() {
         }
       });
 
-      if (completedRef.current) return;
-      completedRef.current = true;
-      // Direct won: cancel the parallel backup so it cannot duplicate.
-      const relaySessionKey = sessionIdRef.current || code;
-      if (relayStartedRef.current && relaySessionKey && sessionTokenRef.current) {
-        void relayRequest(
-          { code: relaySessionKey, role: 'sender', token: sessionTokenRef.current },
-          'cancel'
-        ).catch(() => undefined);
-      }
-      recordTransferHistory(
-        'sent',
-        manifestFiles,
-        Date.now() - transferStartedAtRef.current
-      );
-      updateState('completed');
-      setPeerStatus('Transfer complete');
-      clearSessionSnapshot(SENDER_STORAGE_KEY);
-
-      const sessionKey = sessionIdRef.current || code;
-      fetch('/api/session/release', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: sessionKey, token: sessionTokenRef.current, purge: true })
-      }).catch(() => undefined);
-      setToast({ id: Date.now().toString(), type: 'success', text: 'All files sent successfully.' });
+      completeSenderTransfer();
     } catch (cause) {
       sendingRef.current = false;
       if (completedRef.current || userCancelledRef.current) return;
@@ -1554,11 +1646,10 @@ export default function SendFlow() {
         }
         return;
       }
-      if (!cancelledRef.current) {
-        cleanupConnection();
-        setState('failed');
-        setError('Transfer failed. Please try again.');
-      }
+      setPeerStatus('Waiting for other device...');
+      setTimeout(() => {
+        if (!userCancelledRef.current && !completedRef.current) void startFileTransmission();
+      }, 5_000);
     } finally {
       sendingRef.current = false;
       if (!relayStartedRef.current) setIsApproving(false);
