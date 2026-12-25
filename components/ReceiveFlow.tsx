@@ -54,7 +54,13 @@ import {
   withRelayRetry,
   type RelayCredentials
 } from '@/lib/client/relay';
-import type { RelayEvent, RelayState } from '@/lib/relay/protocol';
+import {
+  RELAY_GET_CONCURRENCY,
+  RELAY_GET_ITEMS,
+  type RelayEvent,
+  type RelayItem,
+  type RelayState
+} from '@/lib/relay/protocol';
 import { triggerFileDownload, validateIncomingManifest } from '@/lib/webrtc/receiver';
 import { AutoDownloadQueue, isRiskyDownloadName, shouldAutoDownload } from '@/lib/client/autoDownload';
 import { deriveSafetyNumber } from '@/lib/client/safetyNumber';
@@ -1371,90 +1377,119 @@ export default function ReceiveFlow() {
     // Resume after the last acknowledged piece; restarting at 0 would
     // stall forever on already-deleted pieces.
     let nextSeq = startSeq;
-    // Highest seq actually written; acknowledged to the server piggybacked
-    // on a later get, never before the bytes are safely stored.
+    // Highest seq actually written; acknowledged to the server only after
+    // the bytes are safely stored, never before.
     let writtenSeq = startSeq - 1;
-    const fetchBatch = (afterSeq: number, ackSeq: number) => {
-      const promise = withRelayRetry(
-        () => relayRequest(credentials, 'get', { afterSeq, ackedSeq: ackSeq }, 30_000),
-        {
-          isCancelled,
-          onRetry: () => setPeerStatus('Network interrupted — reconnecting...')
-        }
-      );
-      // Awaited in the loop below; this branch only prevents an unhandled
-      // rejection while the current batch is still being written.
-      promise.catch(() => undefined);
-      return promise;
-    };
-    // Prefetch: the next batch downloads while the current one is being
-    // decrypted/written, and acknowledgements ride on get requests instead
-    // of a separate round trip per batch, so download bandwidth — not
-    // request latency — limits receiving speed.
-    let prefetched = fetchBatch(nextSeq - 1, writtenSeq);
-    let emptyStreak = 0;
-    for (;;) {
-      if (isCancelled()) return;
-      const result = await prefetched;
-      const relay = result.relay as RelayState | null;
-      if (!relay) throw new Error('This transfer code has expired. Please create a new transfer.');
-      if (relay.status === 'cancelled') throw new Error('Backup was cancelled; waiting for sender to resume.');
-      const items = result.items || [];
-      if (items.length > 0) { markProgress(); emptyStreak = 0; }
-      if (items.length === 0) {
-        // Sender offline / between pieces: wait, resume where it stopped.
-        // This fetch also carries the latest written acknowledgement.
-        // Poll backs off to 2s so hours of waiting stay cheap.
-        if (Date.now() - lastProgressRef.current > 10_000) {
-          setPeerStatus('Waiting for other device...');
-        }
-        await sleep(emptyPollDelayMs(emptyStreak));
-        emptyStreak += 1;
-        prefetched = fetchBatch(nextSeq - 1, writtenSeq);
-        continue;
-      }
-      let contiguousEnd = nextSeq - 1;
-      for (const entry of items) {
-        if (entry.seq !== contiguousEnd + 1) break;
-        contiguousEnd = entry.seq;
-      }
-      prefetched = fetchBatch(contiguousEnd, writtenSeq);
-      let completed = false;
-      for (const entry of items) {
-        if (isCancelled()) return;
-        if (entry.seq < nextSeq) continue;
-        if (entry.seq > nextSeq) break;
-        if (entry.kind === 'chunk') {
-          await enqueueBinary(null, null, base64ToArrayBuffer(entry.data), true);
-        } else if (entry.kind === 'event') {
-          if (entry.event.kind === 'all-complete') {
-            await writeChainRef.current;
-            const missing = incomingRef.current.filter(
-              (file) => !completedFileIdsRef.current.has(file.id)
-            );
-            if (missing.length > 0) {
-              throw new Error(`Transfer ended before "${missing[0].name}" was fully received.`);
-            }
-            completed = true;
-          } else {
-            await processRelayEvent(entry.event);
-          }
-        }
-        nextSeq = entry.seq + 1;
-      }
-      writtenSeq = nextSeq - 1;
-      if (completed) {
-        // Final acknowledgement is explicit so the sender can complete
-        // even if no further get would carry it.
+
+    // Acknowledgements run on their own single-flight chain, separate from
+    // downloads: parallel gets stay pure reads, meta is written by one
+    // serialized stream (parallel meta writes from stale reads could
+    // regress ackedSeq and stall the sender's window), and a slow ack
+    // never blocks receiving. Coalesced: only the newest seq is sent.
+    let lastAckSent = writtenSeq;
+    let queuedAckSeq = writtenSeq;
+    let ackChain: Promise<void> = Promise.resolve();
+    const queueAck = (seq: number, complete = false) => {
+      if (seq <= queuedAckSeq && !complete) return ackChain;
+      queuedAckSeq = Math.max(queuedAckSeq, seq);
+      ackChain = ackChain.then(async () => {
+        if (seq <= lastAckSent && !complete) return;
         await withRelayRetry(
-          () => relayRequest(credentials, 'ack', { ackedSeq: writtenSeq, complete: true }, 30_000),
+          () =>
+            relayRequest(
+              credentials,
+              'ack',
+              { ackedSeq: Math.max(seq, lastAckSent), ...(complete ? { complete: true } : {}) },
+              30_000
+            ),
           {
             isCancelled,
             onRetry: () => setPeerStatus('Network interrupted — reconnecting...')
           }
         );
+        lastAckSent = Math.max(lastAckSent, seq);
+      });
+      // Awaited explicitly at completion; this branch only prevents an
+      // unhandled rejection while downloads continue.
+      ackChain.catch(() => undefined);
+      return ackChain;
+    };
+
+    // Parallel ordered downloads. One get in flight was the speed ceiling:
+    // each batch waited a full relay round trip (several hundred ms from
+    // Pakistan to the relay) before the next could start, capping
+    // receiving near 400KB/s on multi-MB/s links. Now up to
+    // RELAY_GET_CONCURRENCY ranges download at once into a buffer and are
+    // written strictly in sequence order; a gap (sender has not stored
+    // that seq yet) simply waits and refetches its range, while later
+    // ranges already buffered are kept.
+    const buffered = new Map<number, RelayItem>();
+    type FetchResult = { rangeStart: number; items: RelayItem[]; relay: RelayState | null };
+    const inFlight = new Map<number, Promise<FetchResult>>();
+    let nextFetchSeq = startSeq;
+    let emptyStreak = 0;
+
+    const startFetch = (rangeStart: number) => {
+      const promise = (async (): Promise<FetchResult> => {
+        const result = await withRelayRetry(
+          () => relayRequest(credentials, 'get', { afterSeq: rangeStart - 1 }, 30_000),
+          {
+            isCancelled,
+            onRetry: () => setPeerStatus('Network interrupted — reconnecting...')
+          }
+        );
+        return {
+          rangeStart,
+          items: (result.items || []) as RelayItem[],
+          relay: result.relay as RelayState | null
+        };
+      })();
+      promise.catch(() => undefined);
+      inFlight.set(rangeStart, promise);
+    };
+
+    for (;;) {
+      if (isCancelled()) return;
+      // Top up parallel downloads, at most one window of ranges ahead of
+      // the write position so empty polling stays bounded.
+      while (
+        inFlight.size < RELAY_GET_CONCURRENCY &&
+        nextFetchSeq < nextSeq + RELAY_GET_CONCURRENCY * RELAY_GET_ITEMS
+      ) {
+        if (!inFlight.has(nextFetchSeq)) startFetch(nextFetchSeq);
+        nextFetchSeq += RELAY_GET_ITEMS;
       }
+
+      // Write everything contiguous that has arrived, in order.
+      let completed = false;
+      while (buffered.has(nextSeq)) {
+        if (isCancelled()) return;
+        const entry = buffered.get(nextSeq) as RelayItem;
+        buffered.delete(nextSeq);
+        if (entry.kind === 'chunk') {
+          await enqueueBinary(null, null, base64ToArrayBuffer(entry.data), true);
+        } else if (entry.event.kind === 'all-complete') {
+          await writeChainRef.current;
+          const missing = incomingRef.current.filter(
+            (file) => !completedFileIdsRef.current.has(file.id)
+          );
+          if (missing.length > 0) {
+            throw new Error(`Transfer ended before "${missing[0].name}" was fully received.`);
+          }
+          completed = true;
+        } else {
+          await processRelayEvent(entry.event);
+        }
+        writtenSeq = nextSeq;
+        nextSeq += 1;
+        if (completed) break;
+      }
+      if (writtenSeq - lastAckSent >= RELAY_GET_ITEMS * 2) queueAck(writtenSeq);
+
       if (completed) {
+        // Final acknowledgement is explicit and awaited so the sender can
+        // complete even if no further get would carry it.
+        await queueAck(writtenSeq, true);
         if (completedRef.current) return;
         completedRef.current = true;
         relayWatcherActiveRef.current = false;
@@ -1491,7 +1526,58 @@ export default function ReceiveFlow() {
         }, 60_000);
         return;
       }
-      setPeerStatus('Connected — receiving...');
+
+      if (buffered.has(nextSeq)) continue;
+      if (inFlight.size === 0) {
+        // Every fetched range came back with a gap at the write position:
+        // the sender is offline or between pieces. Wait, then refetch the
+        // gap range; resume continues exactly where it stopped. Polling
+        // backs off while waiting so hours offline stay cheap, but stays
+        // snappy while progress is recent.
+        if (Date.now() - lastProgressRef.current > 10_000) {
+          setPeerStatus('Waiting for other device...');
+        }
+        await sleep(
+          Date.now() - lastProgressRef.current > 10_000
+            ? emptyPollDelayMs(emptyStreak)
+            : 100
+        );
+        emptyStreak += 1;
+        nextFetchSeq = nextSeq;
+        continue;
+      }
+
+      const result = await Promise.race(inFlight.values());
+      inFlight.delete(result.rangeStart);
+      if (!result.relay) throw new Error('This transfer code has expired. Please create a new transfer.');
+      if (result.relay.status === 'cancelled') {
+        throw new Error('Backup was cancelled; waiting for sender to resume.');
+      }
+      if (result.items.length > 0) {
+        markProgress();
+        emptyStreak = 0;
+        setPeerStatus('Connected — receiving...');
+      }
+      for (const item of result.items) {
+        if (item.seq >= nextSeq && !buffered.has(item.seq)) buffered.set(item.seq, item);
+      }
+      if (result.items.length < RELAY_GET_ITEMS) {
+        // Gap inside this range: the sender has not stored the rest yet.
+        // Refetch this range next (later buffered ranges are kept), after
+        // a short pause so a slow sender is not polled in a busy loop.
+        nextFetchSeq = Math.min(nextFetchSeq, result.rangeStart);
+        if (!buffered.has(nextSeq)) {
+          if (Date.now() - lastProgressRef.current > 10_000) {
+            setPeerStatus('Waiting for other device...');
+          }
+          await sleep(
+            Date.now() - lastProgressRef.current > 10_000
+              ? emptyPollDelayMs(emptyStreak)
+              : 100
+          );
+          emptyStreak += 1;
+        }
+      }
     }
   }
 

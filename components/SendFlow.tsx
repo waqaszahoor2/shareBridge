@@ -45,7 +45,7 @@ import {
   type RelayCredentials
 } from '@/lib/client/relay';
 import {
-  adaptRelayChunkForThroughput,
+  adaptRelayChunkForAggregate,
   RELAY_BATCH_ITEMS,
   RELAY_INITIAL_CHUNK_BYTES,
   RELAY_PUT_CONCURRENCY,
@@ -1329,6 +1329,30 @@ export default function SendFlow() {
       item: { kind: 'chunk'; data: string } | { kind: 'event'; event: RelayEvent };
       bytes: number;
     };
+    // Aggregate throughput samples (all parallel batches together) for
+    // chunk sizing. One batch's duration includes the fixed relay
+    // round-trip latency and bandwidth shared with the other batches, so
+    // sizing from a single batch kept chunks small and latency-bound on
+    // fast links far from the relay server.
+    const completionSamples: Array<{ at: number; sent: number }> = [
+      { at: performance.now(), sent: relaySent }
+    ];
+    const adaptChunkFromAggregate = () => {
+      const now = performance.now();
+      completionSamples.push({ at: now, sent: relaySent });
+      while (completionSamples.length > 2 && now - completionSamples[0].at > 3_000) {
+        completionSamples.shift();
+      }
+      const first = completionSamples[0];
+      const spanMs = now - first.at;
+      if (spanMs < 800 || relaySent <= first.sent) return;
+      const aggregateBytesPerSecond = ((relaySent - first.sent) / spanMs) * 1000;
+      chunkSize = adaptRelayChunkForAggregate(
+        chunkSize,
+        aggregateBytesPerSecond,
+        RELAY_PUT_CONCURRENCY
+      );
+    };
     let pendingBatch: QueuedRelayItem[] = [];
     const inFlightBatches: Array<Promise<void>> = [];
     let batchError: Error | null = null;
@@ -1339,11 +1363,10 @@ export default function SendFlow() {
       for (;;) {
         if (isCancelled()) throw new Error('Transfer cancelled.');
         while (lastSeq - ackedSeq > RELAY_WINDOW) {
-          await sleep(250);
+          await sleep(100);
           await refreshAcked();
           if (isCancelled()) throw new Error('Transfer cancelled.');
         }
-        const putStarted = performance.now();
         try {
           const result = await withRelayRetry(
             () =>
@@ -1362,12 +1385,8 @@ export default function SendFlow() {
             ackedSeq = Math.max(ackedSeq, result.ackedSeq);
           }
           if (batchBytes > 0) {
-            chunkSize = adaptRelayChunkForThroughput(
-              chunkSize,
-              batchBytes,
-              performance.now() - putStarted
-            );
             relaySent += batchBytes;
+            adaptChunkFromAggregate();
             reportRelayProgress();
             setPeerStatus('Connected — sending...');
           }

@@ -68,6 +68,29 @@ export function reserveDailyRelayBytes(bytes: number): Promise<boolean> {
   return reserveGlobal('relay-bytes', Math.max(0, Math.floor(bytes)), dailyRelayByteCap());
 }
 
+/**
+ * Reservation coordinates for callers that fold the counter increment into
+ * their own Redis pipeline (the relay put hot path: a separate reservation
+ * round trip per batch added a full server-to-store latency to every
+ * upload). The caller pipelines INCRBY key amount + EXPIRE key ttlSeconds
+ * with its writes, checks withinGlobalCap(total, cap), and on rejection
+ * deletes its writes and increments by -amount to roll back. Null when no
+ * reservation is needed (cap disabled or nothing to count).
+ */
+export function dailyRelayBytesReservation(
+  bytes: number
+): { key: string; amount: number; cap: number; ttlSeconds: number } | null {
+  const amount = Math.max(0, Math.floor(bytes));
+  const cap = dailyRelayByteCap();
+  if (cap === 0 || amount <= 0) return null;
+  return {
+    key: `pb:global:relay-bytes:${globalCapDay()}`,
+    amount,
+    cap,
+    ttlSeconds: CAP_TTL_SECONDS
+  };
+}
+
 /** Generic body for cap rejections: no quota numbers or internals leak. */
 export const GLOBAL_CAP_ERROR = {
   success: false,

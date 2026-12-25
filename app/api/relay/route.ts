@@ -9,7 +9,11 @@ import {
 } from '@/lib/server/security';
 import { hasRedis, pipeline, put } from '@/lib/server/store';
 import { authenticateSignalWithRecords } from '@/lib/server/signalAuth';
-import { GLOBAL_CAP_ERROR, reserveDailyRelayBytes } from '@/lib/server/globalCaps';
+import {
+  dailyRelayBytesReservation,
+  GLOBAL_CAP_ERROR,
+  withinGlobalCap
+} from '@/lib/server/globalCaps';
 import {
   extendSessionTtl,
   purgeRelay,
@@ -148,14 +152,35 @@ export async function POST(request: Request) {
     // One pipelined Redis round trip for rate limit + auth records + relay
     // meta. This used to be ~5 sequential REST calls before any work, which
     // capped transfer speed far below the network's actual bandwidth.
+    // For a receiver 'get', the wanted items are read speculatively in the
+    // SAME pipeline: it is a pure read, the values are only returned after
+    // authentication and meta checks pass below, and it removes a whole
+    // server-to-store round trip from every download batch. (Writes are
+    // never speculative: an unauthenticated request must not mutate or
+    // delete anything.)
+    const getAfterSeq =
+      action === 'get' && role === 'receiver'
+        ? typeof body.afterSeq === 'number' && Number.isSafeInteger(body.afterSeq)
+          ? body.afterSeq
+          : -1
+        : null;
+    const getWanted: number[] =
+      getAfterSeq === null
+        ? []
+        : Array.from({ length: RELAY_GET_ITEMS }, (_, i) => getAfterSeq + 1 + i);
     const rateKey = `pb:rate:relay:${getClientIp(request)}:${Math.floor(Date.now() / 60_000)}`;
-    const [rateCount, , rawSessionValue, rawClaimValue, rawMetaValue] = await pipeline([
+    const authCommands: Array<Array<string | number>> = [
       ['INCR', rateKey],
       ['EXPIRE', rateKey, 90],
       ['GET', sessionKey(code)],
       ['GET', receiverKey(code)],
       ['GET', relayMetaKey(code)]
-    ]);
+    ];
+    if (getWanted.length) {
+      authCommands.push(['MGET', ...getWanted.map((seq) => relayItemKey(code, seq))]);
+    }
+    const [rateCount, , rawSessionValue, rawClaimValue, rawMetaValue, prefetchedItemValues] =
+      await pipeline(authCommands);
     if (Number(rateCount) > 1800) {
       return noStoreJson({ success: false, error: 'Relay rate limit exceeded.' }, { status: 429, headers: rateLimitHeaders() });
     }
@@ -387,22 +412,38 @@ export async function POST(request: Request) {
             : sum,
         0
       );
-      if (!(await reserveDailyRelayBytes(newBytes))) {
+      // The daily-cap reservation rides in the same pipeline as the item
+      // writes (it used to be a separate round trip before every batch).
+      // Increment-first keeps concurrent puts from racing past the cap;
+      // if this batch pushed the total over, its items are deleted and
+      // the reservation rolled back before answering, so a rejected batch
+      // stores nothing and consumes no quota.
+      const stale = Date.now() - meta.updatedAt > 60_000;
+      const reservation = dailyRelayBytesReservation(newBytes);
+      const commands: Array<Array<string | number>> = [];
+      if (reservation) {
+        commands.push(['INCRBY', reservation.key, reservation.amount]);
+        commands.push(['EXPIRE', reservation.key, reservation.ttlSeconds]);
+      }
+      for (const item of items) {
+        commands.push([
+          'SET',
+          relayItemKey(code, item.seq),
+          JSON.stringify(item),
+          'EX',
+          ACTIVE_SESSION_TTL_SECONDS
+        ]);
+      }
+      // Meta is not rewritten here: with parallel batches and acks, a put
+      // rewriting meta from its earlier read could regress ackedSeq.
+      const putResults = await pipeline(commands);
+      if (reservation && !withinGlobalCap(Number(putResults[0]), reservation.cap)) {
+        await pipeline([
+          ['DEL', ...items.map((item) => relayItemKey(code, item.seq))],
+          ['INCRBY', reservation.key, -reservation.amount]
+        ]).catch(() => undefined);
         return noStoreJson(GLOBAL_CAP_ERROR, { status: 503 });
       }
-      const stale = Date.now() - meta.updatedAt > 60_000;
-      const commands: Array<Array<string | number>> = items.map((item) => [
-        'SET',
-        relayItemKey(code, item.seq),
-        JSON.stringify(item),
-        'EX',
-        ACTIVE_SESSION_TTL_SECONDS
-      ]);
-      if (stale) {
-        meta.updatedAt = Date.now();
-        commands.push(['SET', relayMetaKey(code), JSON.stringify(meta), 'EX', ACTIVE_SESSION_TTL_SECONDS]);
-      }
-      await pipeline(commands);
       if (stale) await extendSessionTtl(code, session);
       return noStoreJson({
         success: true,
@@ -415,14 +456,12 @@ export async function POST(request: Request) {
       if (role !== 'receiver') {
         return noStoreJson({ success: false, error: 'Only the receiver can read relay items.' }, { status: 403 });
       }
-      const afterSeq =
-        typeof body.afterSeq === 'number' && Number.isSafeInteger(body.afterSeq)
-          ? body.afterSeq
-          : -1;
-      // Piggybacked acknowledgement: the receiver confirms written pieces
-      // on its next get instead of a separate ack request per batch.
-      // Acked seqs are always <= afterSeq, so deleting them cannot touch
-      // the items this same request is about to read.
+      const afterSeq = getAfterSeq ?? -1;
+      // Acknowledgements: current receivers send them on the dedicated
+      // 'ack' action, single-flight, so parallel gets stay pure reads and
+      // meta is written by one serialized stream (parallel gets writing
+      // meta from stale reads could regress ackedSeq). Older cached
+      // clients piggyback ackedSeq on get; keep honouring that here.
       const piggybackAck =
         typeof body.ackedSeq === 'number' && Number.isSafeInteger(body.ackedSeq)
           ? Math.min(body.ackedSeq, afterSeq)
@@ -438,36 +477,30 @@ export async function POST(request: Request) {
         meta.ackedSeq = piggybackAck;
         metaDirty = true;
       }
-      if (afterSeq > meta.maxSeq) {
-        meta.maxSeq = afterSeq;
-        metaDirty = true;
-      }
       if (body.complete === true && meta.status !== 'complete') {
         meta.status = 'complete';
         metaDirty = true;
       }
       const stale = Date.now() - meta.updatedAt > 60_000;
-      if (metaDirty || stale) {
+      if (metaDirty) {
         meta.updatedAt = Date.now();
         commands.push(['SET', relayMetaKey(code), JSON.stringify(meta), 'EX', ACTIVE_SESSION_TTL_SECONDS]);
       }
-      // Probe the next seqs directly instead of trusting meta.maxSeq, which
-      // parallel puts no longer maintain; a missing key is simply a gap.
-      const wanted: number[] = [];
-      for (let seq = afterSeq + 1; seq <= afterSeq + RELAY_GET_ITEMS; seq += 1) {
-        wanted.push(seq);
-      }
-      commands.push(['MGET', ...wanted.map((seq) => relayItemKey(code, seq))]);
-      const results = await pipeline(commands);
+      if (commands.length) await pipeline(commands);
       if (stale) await extendSessionTtl(code, session);
-      const values = results[results.length - 1] as Array<string | null>;
+      // Items were read speculatively with the auth pipeline above; a
+      // missing key is simply a gap (sender has not stored that seq yet).
+      // maxSeq in meta can lag parallel puts, so it is never trusted here.
+      const values = Array.isArray(prefetchedItemValues)
+        ? (prefetchedItemValues as Array<string | null>)
+        : [];
       const items: RelayItem[] = [];
-      for (let index = 0; index < wanted.length; index += 1) {
-        const value = Array.isArray(values) ? values[index] : null;
+      for (let index = 0; index < getWanted.length; index += 1) {
+        const value = values[index];
         if (!value) break; // gap: sender has not stored this seq yet
         try {
           const item = JSON.parse(value) as RelayItem;
-          if (item.seq !== wanted[index]) break;
+          if (item.seq !== getWanted[index]) break;
           items.push(item);
         } catch {
           break;
@@ -489,7 +522,7 @@ export async function POST(request: Request) {
       if (
         !Number.isSafeInteger(ackedSeq) ||
         ackedSeq < -1 ||
-        ackedSeq > meta.ackedSeq + RELAY_BATCH_ITEMS * 8
+        ackedSeq > meta.ackedSeq + RELAY_BATCH_ITEMS * 16
       ) {
         return noStoreJson({ success: false, error: 'Invalid acknowledgement.' }, { status: 400 });
       }

@@ -1239,8 +1239,8 @@ test('receiver progress: percentage, speed window, decay, formatting, wiring', a
   assert.ok(card.includes("t('timeRemaining')"));
 });
 
-// Test 55: Relay throughput — batched parallel puts, piggybacked acks,
-// throughput-sized chunks; receiver auto-download queue.
+// Test 55: Relay throughput — batched parallel puts AND gets, single-flight
+// acks, aggregate-throughput-sized chunks; receiver auto-download queue.
 test('relay speed: batch window, throughput chunk sizing, auto-download queue', async () => {
   const relay = await import('../lib/relay/protocol.ts');
   // A 4-item batch of max chunks fits request/response and Redis value limits.
@@ -1250,30 +1250,46 @@ test('relay speed: batch window, throughput chunk sizing, auto-download queue', 
   assert.equal(relay.relayBatchWithinWindow(relay.RELAY_WINDOW - 1, 4, -1), false);
   assert.equal(relay.relayBatchWithinWindow(0, relay.RELAY_BATCH_ITEMS + 1, -1), false);
   assert.equal(relay.relayBatchWithinWindow(5, 4, 5), false);
-  // 2MB/s link: chunks grow to the cap so bandwidth, not round trips, limits.
+  // Aggregate sizing: a 5MB/s link (all parallel batches together) grows
+  // chunks to the cap so bandwidth, not round trips, limits. Sizing from
+  // one batch's latency-inflated duration was the ~400KB/s ceiling bug.
   let chunk = relay.RELAY_INITIAL_CHUNK_BYTES;
   for (let i = 0; i < 6; i += 1) {
-    chunk = relay.adaptRelayChunkForThroughput(chunk, 4 * chunk, (4 * chunk) / 2000);
+    chunk = relay.adaptRelayChunkForAggregate(chunk, 5 * 1024 * 1024, relay.RELAY_PUT_CONCURRENCY);
   }
-  assert.ok(chunk > 450 * 1024, `chunk ${chunk}`);
+  assert.equal(chunk, relay.RELAY_MAX_CHUNK_BYTES);
+  // 625KB/s aggregate (a 5Mbps link) still sizes chunks well above the
+  // floor instead of collapsing to latency-bound pieces.
+  chunk = relay.RELAY_INITIAL_CHUNK_BYTES;
+  for (let i = 0; i < 6; i += 1) {
+    chunk = relay.adaptRelayChunkForAggregate(chunk, 625 * 1024, relay.RELAY_PUT_CONCURRENCY);
+  }
+  assert.ok(chunk >= 48 * 1024, `chunk ${chunk}`);
   // 50KB/s link: chunks shrink to the floor so pieces ack/resume quickly.
   chunk = relay.RELAY_MAX_CHUNK_BYTES;
   for (let i = 0; i < 8; i += 1) {
-    chunk = relay.adaptRelayChunkForThroughput(chunk, 4 * chunk, (4 * chunk) / 50);
+    chunk = relay.adaptRelayChunkForAggregate(chunk, 50 * 1024, relay.RELAY_PUT_CONCURRENCY);
   }
   assert.equal(chunk, relay.RELAY_MIN_CHUNK_BYTES);
-  assert.equal(relay.adaptRelayChunkForThroughput(128 * 1024, 0, 100), 128 * 1024);
+  assert.equal(relay.adaptRelayChunkForAggregate(128 * 1024, 0, 4), 128 * 1024);
+  // Parallel downloads stay inside the acknowledgement window.
+  assert.equal(relay.RELAY_GET_CONCURRENCY, 4);
+  assert.ok(relay.RELAY_GET_CONCURRENCY * relay.RELAY_GET_ITEMS <= relay.RELAY_WINDOW);
 
-  // Wiring: sender batches in parallel, receiver prefetches + piggybacks
-  // acks, server pipelines Redis and accepts put-batch.
+  // Wiring: sender batches in parallel, receiver downloads ranges in
+  // parallel with single-flight acks, server pipelines Redis (speculative
+  // read-only MGET with auth; cap reservation folded into the put
+  // pipeline) and accepts put-batch.
   const send = await readFile(new URL('../components/SendFlow.tsx', import.meta.url), 'utf8');
   const receive = await readFile(new URL('../components/ReceiveFlow.tsx', import.meta.url), 'utf8');
   const route = await readFile(new URL('../app/api/relay/route.ts', import.meta.url), 'utf8');
   assert.ok(send.includes("'put-batch'"));
   assert.ok(send.includes('RELAY_PUT_CONCURRENCY'));
-  assert.ok(send.includes('adaptRelayChunkForThroughput'));
-  assert.ok(receive.includes('prefetched = fetchBatch(contiguousEnd, writtenSeq)'));
-  assert.ok(receive.includes("{ afterSeq, ackedSeq: ackSeq }"));
+  assert.ok(send.includes('adaptRelayChunkForAggregate'));
+  assert.ok(receive.includes('RELAY_GET_CONCURRENCY'));
+  assert.ok(receive.includes("relayRequest(credentials, 'get', { afterSeq: rangeStart - 1 }"));
+  assert.ok(receive.includes('queueAck(writtenSeq)'));
+  assert.ok(route.includes('dailyRelayBytesReservation(newBytes)'));
   assert.ok(route.includes("action === 'put-batch'"));
   assert.ok(route.includes('authenticateSignalWithRecords'));
   assert.ok(route.includes('await pipeline(commands)'));
@@ -1341,16 +1357,16 @@ test('improvements: ETA format, concurrency, multi-file, chunk parts', async () 
   // the server storage bound (window x max chunk).
   assert.equal(relay.RELAY_PUT_CONCURRENCY, 4);
   assert.ok(relay.RELAY_PUT_CONCURRENCY * relay.RELAY_BATCH_ITEMS <= relay.RELAY_WINDOW);
-  assert.ok(relay.RELAY_WINDOW * relay.RELAY_MAX_CHUNK_BYTES <= 12 * 1024 * 1024);
+  assert.ok(relay.RELAY_WINDOW * relay.RELAY_MAX_CHUNK_BYTES <= 16 * 1024 * 1024);
   // Fast link reaches the cap in a few batches; slow link reaches floor.
   let chunk = relay.RELAY_INITIAL_CHUNK_BYTES;
   for (let i = 0; i < 4; i += 1) {
-    chunk = relay.adaptRelayChunkForThroughput(chunk, 4 * chunk, (4 * chunk) / 2000);
+    chunk = relay.adaptRelayChunkForAggregate(chunk, 5 * 1024 * 1024, relay.RELAY_PUT_CONCURRENCY);
   }
   assert.equal(chunk, relay.RELAY_MAX_CHUNK_BYTES);
   chunk = relay.RELAY_MAX_CHUNK_BYTES;
   for (let i = 0; i < 8; i += 1) {
-    chunk = relay.adaptRelayChunkForThroughput(chunk, 4 * chunk, (4 * chunk) / 50);
+    chunk = relay.adaptRelayChunkForAggregate(chunk, 50 * 1024, relay.RELAY_PUT_CONCURRENCY);
   }
   assert.equal(chunk, relay.RELAY_MIN_CHUNK_BYTES);
 
@@ -1683,7 +1699,7 @@ test('global daily caps, honest size limits, metadata minimisation', async () =>
   assert.ok(create.includes("enforceRateLimit(request, 'create', 20)"));
 
   const relayRoute = await readFile(new URL('../app/api/relay/route.ts', import.meta.url), 'utf8');
-  assert.ok(relayRoute.includes('reserveDailyRelayBytes(newBytes)'));
+  assert.ok(relayRoute.includes('dailyRelayBytesReservation(newBytes)'));
   assert.ok(relayRoute.includes('GLOBAL_CAP_ERROR'));
 
   const protocol = await import('../lib/relay/protocol.ts');
