@@ -2989,3 +2989,19 @@ html[data-theme="light"] .buttonGlow:disabled {
     color: #1E40AF;
   }
 }
+
+/* Settings theme row + bottom nav must fit small phones */
+.themeOptions {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.themeOption {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mobileBottomNav a,
+.mobileBottomNav > * {
+  min-width: 0;
+  flex: 1 1 0;
+}
