@@ -3293,3 +3293,14 @@ html[data-theme="light"] .buttonGlow:disabled {
     z-index: 1;
   }
 }
+
+/* Completion actions must always be tappable (owner bug 2026-12-26) */
+.successCard .actionRow {
+  position: relative;
+  z-index: 5;
+}
+
+.successCard .actionRow .button {
+  pointer-events: auto;
+  min-height: 48px;
+}

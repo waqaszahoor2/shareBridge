@@ -2505,9 +2505,13 @@ export default function ReceiveFlow() {
               <button type="button" className="button buttonPrimary" onClick={resetToStart}>
                 Receive Another Transfer
               </button>
-              <Link href="/history" className="button buttonGhost">
+              <button
+                type="button"
+                className="button buttonGhost"
+                onClick={() => { window.location.href = '/history'; }}
+              >
                 View History
-              </Link>
+              </button>
             </div>
           </div>
         )}
