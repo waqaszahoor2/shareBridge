@@ -3183,3 +3183,22 @@ html[data-theme="light"] .buttonGlow:disabled {
     font-size: clamp(72px, 7vw, 108px);
   }
 }
+
+@media (min-width: 961px) {
+  .receiverStepBox,
+  .receiverStepBox .joinForm {
+    max-width: none;
+    width: 100%;
+  }
+
+  .receiverStepBox .joinForm {
+    min-height: 54vh;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+
+  .dropzone {
+    min-height: 62vh;
+  }
+}
