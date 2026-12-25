@@ -46,7 +46,13 @@ function openDb(): Promise<IDBDatabase> {
 }
 
 function idbRequest<T>(run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
-  return openDb().then(
+  // IndexedDB can hang forever (blocked upgrade, storage pressure);
+  // a hung key restore froze transfers on Connecting. Time out and
+  // let callers fall back to a fresh pair.
+  const timeout = new Promise<never>((_, reject) =>
+    setTimeout(() => reject(new Error('IndexedDB timed out')), 3_000)
+  );
+  return Promise.race([timeout, openDb().then(
     (db) =>
       new Promise<T>((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, 'readwrite');
@@ -59,7 +65,7 @@ function idbRequest<T>(run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T
           reject(tx.error || new Error('IndexedDB transaction failed'));
         };
       })
-  );
+  )]);
 }
 
 function isKeyPair(value: unknown): value is CryptoKeyPair {
