@@ -134,8 +134,8 @@ export default function HomeHero() {
       // Desktop right side: orbit-sphere 3D animation (owner reference
       // 2026-12-26) — tilted orbit rings, glowing dots, file cubes
       // travelling the orbits, covering the right half.
-      if (width / dpr > 960) {
-        const orbitR = Math.min(width * 0.30, height * 0.52);
+      {
+        const orbitR = width / dpr > 960 ? Math.min(width * 0.30, height * 0.52) : Math.min(width * 0.46, height * 0.34);
         const tilts = [-0.42, 0.18, 0.85, -1.05];
         tilts.forEach((tilt, i) => {
           ctx.save();
