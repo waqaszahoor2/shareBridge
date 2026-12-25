@@ -2359,3 +2359,113 @@ a {
 .legalPage h2 {
   margin-top: 1.75rem;
 }
+
+/* SPEED-TUNNEL HERO (Style 6, owner-approved 2026-12-26) */
+.landingRoot {
+  padding-bottom: 0;
+}
+
+.tunnelHero {
+  position: relative;
+  overflow: hidden;
+  background-color: #0B0F17;
+  color: #FFFFFF;
+  min-height: calc(100dvh - 190px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tunnelHeroCanvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.tunnelHeroContent {
+  position: relative;
+  text-align: center;
+  padding: 64px 24px 72px;
+  max-width: 760px;
+}
+
+.tunnelHeroContent h1 {
+  margin: 0;
+  font-family: var(--font-display), Georgia, serif;
+  font-style: italic;
+  font-weight: 600;
+  font-size: clamp(36px, 7vw, 60px);
+  line-height: 1.12;
+  text-shadow: 0 2px 24px rgba(11, 15, 23, 0.9);
+}
+
+.tunnelHeroContent p {
+  margin: 18px auto 0;
+  max-width: 440px;
+  color: #C7D5EA;
+  font-size: 16px;
+  line-height: 1.55;
+  text-shadow: 0 1px 12px rgba(11, 15, 23, 0.9);
+}
+
+.tunnelHeroCta {
+  margin-top: 36px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 18px;
+}
+
+.tunnelHeroSend {
+  background: linear-gradient(180deg, #3B82F6, #2563EB);
+  color: #FFFFFF;
+  font-family: var(--font-display), Georgia, serif;
+  font-style: italic;
+  font-weight: 700;
+  font-size: 20px;
+  padding: 16px 50px;
+  border-radius: 14px;
+  text-decoration: none;
+  box-shadow: 0 12px 38px rgba(37, 99, 235, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  transition: transform 160ms ease, box-shadow 160ms ease;
+}
+
+.tunnelHeroSend:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 16px 44px rgba(37, 99, 235, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+.tunnelHeroReceive {
+  color: #E5EDF9;
+  font-size: 16px;
+  text-decoration: none;
+  border-bottom: 1px solid rgba(147, 197, 253, 0.7);
+  padding-bottom: 3px;
+}
+
+.tunnelHeroHow {
+  background: none;
+  border: none;
+  color: #93C5FD;
+  font-size: 14px;
+  cursor: pointer;
+  padding: 4px 8px;
+}
+
+.tunnelHeroSend:focus-visible,
+.tunnelHeroReceive:focus-visible,
+.tunnelHeroHow:focus-visible {
+  outline: 2px solid #93C5FD;
+  outline-offset: 3px;
+}
+
+@media (max-width: 760px) {
+  .tunnelHero {
+    min-height: calc(100dvh - 210px);
+  }
+
+  .tunnelHeroContent {
+    padding: 48px 20px 96px;
+  }
+}

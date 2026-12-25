@@ -1,5 +1,5 @@
 import type { Metadata, Viewport } from 'next';
-import { JetBrains_Mono, Plus_Jakarta_Sans } from 'next/font/google';
+import { JetBrains_Mono, Playfair_Display, Plus_Jakarta_Sans } from 'next/font/google';
 import AppHeader from '@/components/AppHeader';
 import ServiceWorkerRegistration from '@/components/ServiceWorkerRegistration';
 import ClientErrorBeacon from '@/components/ClientErrorBeacon';
@@ -11,6 +11,14 @@ const uiFont = Plus_Jakarta_Sans({
   subsets: ['latin'],
   display: 'swap',
   variable: '--font-ui'
+});
+
+const displayFont = Playfair_Display({
+  subsets: ['latin'],
+  style: ['italic'],
+  weight: ['600', '700'],
+  display: 'swap',
+  variable: '--font-display'
 });
 
 const monoFont = JetBrains_Mono({
@@ -69,7 +77,7 @@ export default async function RootLayout({ children }: Readonly<{ children: Reac
   await headers();
   return (
     <html lang="en" suppressHydrationWarning>
-      <body className={`${uiFont.variable} ${monoFont.variable}`} suppressHydrationWarning>
+      <body className={`${uiFont.variable} ${monoFont.variable} ${displayFont.variable}`} suppressHydrationWarning>
         <AppHeader />
         <ServiceWorkerRegistration />
         <ClientErrorBeacon />
