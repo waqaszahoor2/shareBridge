@@ -3202,3 +3202,34 @@ html[data-theme="light"] .buttonGlow:disabled {
     min-height: 62vh;
   }
 }
+
+/* DESKTOP HERO SPLIT (owner direction 2026-12-26): transfer buttons
+   one side, tunnel animation the other. Mobile stays centered. */
+@media (min-width: 961px) {
+  .tunnelHero {
+    place-items: center start;
+  }
+
+  .tunnelHeroCanvas {
+    left: auto;
+    right: 0;
+    width: 60%;
+    -webkit-mask-image: linear-gradient(90deg, transparent, #000 22%);
+    mask-image: linear-gradient(90deg, transparent, #000 22%);
+  }
+
+  .tunnelHeroContent {
+    text-align: left;
+    margin-left: max(36px, calc((100vw - 1440px) / 2 + 36px));
+    max-width: 620px;
+    padding: 72px 24px 88px 0;
+  }
+
+  .tunnelHeroContent p {
+    margin-inline: 0;
+  }
+
+  .tunnelHeroActions {
+    justify-content: flex-start;
+  }
+}
