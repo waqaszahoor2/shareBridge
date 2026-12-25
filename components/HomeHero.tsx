@@ -58,7 +58,7 @@ export default function HomeHero() {
       ctx.clearRect(0, 0, width, height);
       ctx.fillStyle = '#0B0F17';
       ctx.fillRect(0, 0, width, height);
-      const cx = width / 2;
+      const cx = width / dpr > 960 ? width * 0.74 : width / 2;
       const cy = height * 0.58;
 
       const glow = ctx.createRadialGradient(cx, cy, 4, cx, cy, width * 0.55);
@@ -71,7 +71,7 @@ export default function HomeHero() {
       // Tunnel rings rushing outward.
       for (let ring = 0; ring < 9; ring += 1) {
         const u = (ring / 9 + time * 0.14) % 1;
-        const radius = Math.pow(u, 1.8) * width * 0.72;
+        const radius = Math.pow(u, 1.8) * width * 0.58;
         ctx.beginPath();
         ctx.ellipse(cx, cy, radius, radius * 0.62, 0, 0, Math.PI * 2);
         ctx.strokeStyle = `rgba(96,165,250,${0.42 * (1 - u)})`;

@@ -3270,3 +3270,26 @@ html[data-theme="light"] .buttonGlow:disabled {
     width: 56%;
   }
 }
+
+@media (min-width: 961px) {
+  .tunnelHeroCanvas {
+    left: 0;
+    right: auto;
+    width: 100%;
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+
+  .tunnelHero::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, rgba(11, 15, 23, 0.94) 0%, rgba(11, 15, 23, 0.72) 34%, rgba(11, 15, 23, 0) 58%);
+    pointer-events: none;
+  }
+
+  .tunnelHeroContent {
+    position: relative;
+    z-index: 1;
+  }
+}
