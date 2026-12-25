@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { formatBytes, formatTime } from '@/lib/client/files';
 import {
@@ -11,6 +11,23 @@ import {
 } from '@/lib/client/history';
 import { IconArrowDown, IconArrowUp, IconClock } from './Icons';
 
+function dayLabel(date: Date): string {
+  const today = new Date();
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  const sameDay = (a: Date, b: Date) =>
+    a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  if (sameDay(date, today)) return 'TODAY';
+  if (sameDay(date, yesterday)) return 'YESTERDAY';
+  return date
+    .toLocaleDateString(undefined, {
+      day: 'numeric',
+      month: 'short',
+      year: date.getFullYear() === today.getFullYear() ? undefined : 'numeric'
+    })
+    .toUpperCase();
+}
+
 export default function TransferHistory() {
   const [entries, setEntries] = useState<TransferHistoryEntry[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -20,6 +37,17 @@ export default function TransferHistory() {
     setEntries(readTransferHistory());
     setLoaded(true);
   }, []);
+
+  const groups = useMemo(() => {
+    const grouped: { label: string; items: TransferHistoryEntry[] }[] = [];
+    for (const entry of entries) {
+      const label = dayLabel(new Date(entry.completedAt));
+      const group = grouped.find((item) => item.label === label);
+      if (group) group.items.push(entry);
+      else grouped.push({ label, items: [entry] });
+    }
+    return grouped;
+  }, [entries]);
 
   function handleRemove(id: string) {
     if (!removeTransferHistoryEntry(id)) {
@@ -64,47 +92,54 @@ export default function TransferHistory() {
         </section>
       ) : (
         <>
-          <div className="historyToolbar">
-            <span className="mono">{entries.length} completed {entries.length === 1 ? 'transfer' : 'transfers'}</span>
-            <button type="button" className="button buttonGhost buttonSmall" onClick={handleClear}>Clear history</button>
-          </div>
-          <section className="historyList" aria-label="Completed transfers">
-            {entries.map((entry) => (
-              <article className="historyCard" key={entry.id}>
-                <div className="historyDirectionIcon" aria-hidden="true">
-                  {entry.direction === 'sent' ? <IconArrowUp /> : <IconArrowDown />}
-                </div>
-                <div className="historyDetails">
-                  <div className="historyTitleLine">
-                    <h2>{entry.direction === 'sent' ? 'Files sent' : 'Files received'}</h2>
-                    <time dateTime={entry.completedAt} className="mono">
-                      {new Date(entry.completedAt).toLocaleString()}
-                    </time>
-                  </div>
-                  <p className="historySummary mono">
-                    {entry.files.length} {entry.files.length === 1 ? 'file' : 'files'} · {formatBytes(entry.totalBytes)} ·
-                    {' '}{formatTime(entry.durationMs / 1000)}
-                  </p>
-                  <ul className="historyFileList">
-                    {entry.files.map((file, index) => (
-                      <li key={`${entry.id}-${index}`}>
-                        <span>{file.name}</span>
-                        <small className="mono">{formatBytes(file.size)}</small>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-                <button
-                  type="button"
-                  className="button buttonGhost buttonSmall"
-                  onClick={() => handleRemove(entry.id)}
-                  aria-label={`Remove ${entry.direction} transfer from history`}
-                >
-                  Remove
-                </button>
-              </article>
-            ))}
-          </section>
+          {groups.map((group) => (
+            <section key={group.label} aria-label={`Transfers ${group.label.toLowerCase()}`}>
+              <h2 className="historyDayLabel">{group.label}</h2>
+              {group.items.map((entry) => {
+                const when = new Date(entry.completedAt);
+                const firstName = entry.files[0]?.name ?? 'Files';
+                const name =
+                  entry.files.length > 1 ? `${firstName} +${entry.files.length - 1} more` : firstName;
+                return (
+                  <article className="historyRow" key={entry.id}>
+                    <div
+                      className={`historyRowIcon ${entry.direction === 'received' ? 'received' : ''}`}
+                      aria-hidden="true"
+                    >
+                      {entry.direction === 'sent' ? <IconArrowUp /> : <IconArrowDown />}
+                    </div>
+                    <div className="historyRowMeta">
+                      <div
+                        className="historyRowName"
+                        title={entry.files.map((file) => file.name).join(', ')}
+                      >
+                        {name}
+                      </div>
+                      <div className="historyRowDetail">
+                        {entry.direction === 'sent' ? 'Sent' : 'Received'} ·{' '}
+                        <time dateTime={entry.completedAt}>
+                          {when.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}
+                        </time>{' '}
+                        · {formatTime(entry.durationMs / 1000)}
+                      </div>
+                    </div>
+                    <div className="historyRowSize">{formatBytes(entry.totalBytes)}</div>
+                    <button
+                      type="button"
+                      className="historyRowRemove"
+                      onClick={() => handleRemove(entry.id)}
+                      aria-label={`Remove ${entry.direction} transfer from history`}
+                    >
+                      ×
+                    </button>
+                  </article>
+                );
+              })}
+            </section>
+          ))}
+          <button type="button" className="historyClear" onClick={handleClear}>
+            Clear history
+          </button>
         </>
       )}
     </main>

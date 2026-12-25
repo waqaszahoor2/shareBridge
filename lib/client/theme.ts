@@ -10,7 +10,7 @@ export function readThemeMode(): ThemeMode {
     if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
   } catch (error) {
   }
-  return 'system';
+  return 'dark';
 }
 
 export function applyThemeMode(mode: ThemeMode): void {
