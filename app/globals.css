@@ -2848,3 +2848,109 @@ html[data-theme="light"] .mobileBottomNav {
     border-top-color: #E2E8F0;
   }
 }
+
+/* SETTINGS — same dark professional grading, light matched */
+.utilityCard {
+  background: rgba(17, 24, 39, 0.72);
+  border: 1px solid rgba(147, 197, 253, 0.13);
+  border-radius: 16px;
+}
+
+.settingsCard {
+  margin-bottom: 14px;
+}
+
+.utilityHeroIcon {
+  background: rgba(37, 99, 235, 0.18);
+  color: #60A5FA;
+  border-radius: 12px;
+}
+
+.themeOptions {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.themeOption {
+  background: #111827;
+  border: 1.6px solid rgba(147, 197, 253, 0.16);
+  border-radius: 14px;
+  color: #9FB2CC;
+  padding: 16px 8px;
+  cursor: pointer;
+}
+
+.themeOptionActive {
+  border-color: #3B82F6;
+  color: #FFFFFF;
+  background: rgba(37, 99, 235, 0.14);
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18);
+}
+
+.textField {
+  background: #111827;
+  border: 1.6px solid rgba(96, 165, 250, 0.35);
+  border-radius: 12px;
+  color: #FFFFFF;
+  padding: 12px 14px;
+}
+
+.textField:focus {
+  border-color: #3B82F6;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.22);
+  outline: none;
+}
+
+html[data-theme="light"] .utilityCard {
+  background: #FFFFFF;
+  border-color: #E2E8F0;
+}
+
+html[data-theme="light"] .utilityHeroIcon {
+  background: rgba(37, 99, 235, 0.12);
+  color: #2563EB;
+}
+
+html[data-theme="light"] .themeOption {
+  background: #F8FAFC;
+  border-color: #E2E8F0;
+  color: #475569;
+}
+
+html[data-theme="light"] .themeOptionActive {
+  border-color: #2563EB;
+  color: #0F172A;
+  background: rgba(37, 99, 235, 0.08);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+}
+
+html[data-theme="light"] .textField {
+  background: #FFFFFF;
+  border-color: rgba(37, 99, 235, 0.35);
+  color: #0F172A;
+}
+
+@media (prefers-color-scheme: light) {
+  html:not([data-theme="dark"]) .utilityCard {
+    background: #FFFFFF;
+    border-color: #E2E8F0;
+  }
+
+  html:not([data-theme="dark"]) .themeOption {
+    background: #F8FAFC;
+    border-color: #E2E8F0;
+    color: #475569;
+  }
+
+  html:not([data-theme="dark"]) .themeOptionActive {
+    border-color: #2563EB;
+    color: #0F172A;
+    background: rgba(37, 99, 235, 0.08);
+  }
+
+  html:not([data-theme="dark"]) .textField {
+    background: #FFFFFF;
+    color: #0F172A;
+  }
+}
