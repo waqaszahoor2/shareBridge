@@ -3252,3 +3252,21 @@ html[data-theme="light"] .buttonGlow:disabled {
     text-align: left;
   }
 }
+
+@media (min-width: 961px) {
+  .tunnelHero {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+  }
+
+  .tunnelHeroContent {
+    margin-left: 72px;
+    margin-right: 0;
+    max-width: 600px;
+  }
+
+  .tunnelHeroCanvas {
+    width: 56%;
+  }
+}
