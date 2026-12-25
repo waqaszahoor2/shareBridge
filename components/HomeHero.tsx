@@ -130,6 +130,63 @@ export default function HomeHero() {
         ctx.restore();
       }
 
+
+      // Desktop right side: orbit-sphere 3D animation (owner reference
+      // 2026-12-26) — tilted orbit rings, glowing dots, file cubes
+      // travelling the orbits, covering the right half.
+      if (width / dpr > 960) {
+        const orbitR = Math.min(width * 0.30, height * 0.52);
+        const tilts = [-0.42, 0.18, 0.85, -1.05];
+        tilts.forEach((tilt, i) => {
+          ctx.save();
+          ctx.translate(cx, cy);
+          ctx.rotate(tilt + Math.sin(time * 0.12 + i) * 0.05);
+          ctx.beginPath();
+          ctx.ellipse(0, 0, orbitR * (1 - i * 0.07), orbitR * 0.42, 0, 0, Math.PI * 2);
+          ctx.strokeStyle = `rgba(96,165,250,${0.5 - i * 0.08})`;
+          ctx.lineWidth = 1.4 * dpr;
+          ctx.stroke();
+          ctx.restore();
+        });
+        for (let i = 0; i < 46; i += 1) {
+          const a = time * (0.25 + (i % 5) * 0.05) + i * 2.399;
+          const rr = orbitR * (0.55 + ((i * 37) % 50) / 100);
+          const px = cx + Math.cos(a) * rr;
+          const py = cy + Math.sin(a) * rr * 0.62;
+          ctx.fillStyle = `rgba(191,219,254,${0.35 + ((i * 13) % 60) / 100})`;
+          ctx.beginPath();
+          ctx.arc(px, py, (1.2 + (i % 3)) * dpr, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        for (let i = 0; i < 9; i += 1) {
+          const a = time * 0.32 + i * 0.7;
+          const rr = orbitR * (0.72 + (i % 3) * 0.16);
+          const px = cx + Math.cos(a) * rr;
+          const py = cy + Math.sin(a) * rr * 0.6;
+          const size = (20 + (i % 4) * 11) * dpr;
+          ctx.save();
+          ctx.translate(px, py);
+          ctx.rotate(Math.sin(time * 0.6 + i) * 0.35);
+          ctx.fillStyle = 'rgba(37,99,235,0.88)';
+          ctx.shadowColor = 'rgba(59,130,246,0.95)';
+          ctx.shadowBlur = 22 * dpr;
+          ctx.beginPath();
+          ctx.roundRect(-size / 2, -size / 2, size, size, size * 0.2);
+          ctx.fill();
+          ctx.shadowBlur = 0;
+          ctx.strokeStyle = 'rgba(219,234,254,0.9)';
+          ctx.lineWidth = 1.6 * dpr;
+          for (let line = 0; line < 3; line += 1) {
+            const lx = -size * 0.22 + line * size * 0.22;
+            ctx.beginPath();
+            ctx.moveTo(lx, -size * 0.24);
+            ctx.lineTo(lx, size * 0.24);
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+      }
+
       if (running && !reduced) raf = requestAnimationFrame(draw);
     };
 
