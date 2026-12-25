@@ -3171,3 +3171,15 @@ html[data-theme="light"] .buttonGlow:disabled {
     padding: 16px 20px;
   }
 }
+
+@media (min-width: 961px) {
+  .tunnelHero {
+    min-height: calc(100dvh - 124px);
+    display: grid;
+    place-items: center;
+  }
+
+  .tunnelHeroContent h1 {
+    font-size: clamp(72px, 7vw, 108px);
+  }
+}
