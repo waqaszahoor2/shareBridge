@@ -32,7 +32,7 @@ import type { FileMeta } from '@/lib/types';
  * acknowledgement headroom beyond the in-flight items.
  */
 
-export const RELAY_WINDOW = 96;
+export const RELAY_WINDOW = 64;
 export const RELAY_MIN_CHUNK_BYTES = 16 * 1024;
 /**
  * 512KB raw -> ~683KB base64 JSON item, safely under the ~1MB single-value
@@ -50,9 +50,9 @@ export const RELAY_INITIAL_CHUNK_BYTES = RELAY_MAX_CHUNK_BYTES;
 export const RELAY_BATCH_ITEMS = 6;
 export const RELAY_GET_ITEMS = 6;
 /** Concurrent put-batch requests the sender keeps in flight. */
-export const RELAY_PUT_CONCURRENCY = 8;
+export const RELAY_PUT_CONCURRENCY = 6;
 /** Concurrent get requests the receiver keeps in flight (ordered ranges). */
-export const RELAY_GET_CONCURRENCY = 8;
+export const RELAY_GET_CONCURRENCY = 6;
 /** Base64 inflates by 4/3; frame header + GCM overhead is under 128 bytes. */
 export const RELAY_MAX_ITEM_BASE64_LENGTH = Math.ceil((RELAY_MAX_CHUNK_BYTES + 1024) / 3) * 4;
 export const RELAY_MAX_BODY_BYTES = 4_300_000;
