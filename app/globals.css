@@ -2095,6 +2095,7 @@ a {
 }
 
 .modalCloseBtn {
+  color: var(--text-primary);
   background: transparent;
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-sm);
