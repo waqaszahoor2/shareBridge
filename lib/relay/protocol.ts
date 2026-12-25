@@ -19,37 +19,43 @@ import type { FileMeta } from '@/lib/types';
  *
  * Flow control: the sender may run at most RELAY_WINDOW items ahead of the
  * receiver's acknowledged sequence, which bounds server storage per session
- * to roughly RELAY_WINDOW * RELAY_MAX_CHUNK_BYTES (32 x 512KB = 16MB raw,
+ * to roughly RELAY_WINDOW * RELAY_MAX_CHUNK_BYTES (64 x 512KB = 32MB raw,
  * ~21MB base64, only reached if the receiver goes offline mid-transfer;
- * acknowledged items are deleted immediately). Four concurrent 4-item
- * upload batches and four concurrent 4-item download batches keep up to 16
- * items in flight each way, so link bandwidth — not the round-trip time to
- * the relay server — is the limit on fast networks. (A single download
- * batch in flight capped receiving near 400KB/s from Pakistan, where one
- * relay round trip costs several hundred milliseconds, even on a link
- * giving several MB/s.) The window still leaves acknowledgement headroom
- * beyond the in-flight items.
+ * acknowledged items are deleted immediately). Six concurrent 6-item
+ * upload batches and six concurrent 6-item download batches keep up to 36
+ * items (up to ~18MB) in flight each way, so link bandwidth — not the
+ * round-trip time to the relay server — is the limit on fast networks.
+ * (A single download batch in flight capped receiving near 400KB/s from
+ * Pakistan, where one relay round trip costs several hundred
+ * milliseconds; four parallel batches reached only ~0.6-1.8MB/s on a
+ * measured 40/49Mbps link, still latency-bound.) The window leaves
+ * acknowledgement headroom beyond the in-flight items.
  */
 
-export const RELAY_WINDOW = 32;
+export const RELAY_WINDOW = 64;
 export const RELAY_MIN_CHUNK_BYTES = 16 * 1024;
 /**
  * 512KB raw -> ~683KB base64 JSON item, safely under the ~1MB single-value
- * ceiling of hosted Redis REST stores, and a 4-item batch body (~2.8MB)
- * stays under the ~4.5MB serverless request/response limit.
+ * ceiling of hosted Redis REST stores, and a 6-item batch body (~4.2MB)
+ * stays under the ~4.5MB serverless request/response limit. Bigger
+ * batches amortise the fixed per-request latency and server processing
+ * over more bytes.
  */
 export const RELAY_MAX_CHUNK_BYTES = 512 * 1024;
-export const RELAY_INITIAL_CHUNK_BYTES = 256 * 1024;
+// Start at the cap: on a fast link the first batches are already full-size
+// instead of ramping up through latency-bound small pieces; adaptation
+// shrinks chunks only when measured aggregate throughput is truly low.
+export const RELAY_INITIAL_CHUNK_BYTES = RELAY_MAX_CHUNK_BYTES;
 /** Items per put-batch request / get response. */
-export const RELAY_BATCH_ITEMS = 4;
-export const RELAY_GET_ITEMS = 4;
+export const RELAY_BATCH_ITEMS = 6;
+export const RELAY_GET_ITEMS = 6;
 /** Concurrent put-batch requests the sender keeps in flight. */
-export const RELAY_PUT_CONCURRENCY = 4;
+export const RELAY_PUT_CONCURRENCY = 6;
 /** Concurrent get requests the receiver keeps in flight (ordered ranges). */
-export const RELAY_GET_CONCURRENCY = 4;
+export const RELAY_GET_CONCURRENCY = 6;
 /** Base64 inflates by 4/3; frame header + GCM overhead is under 128 bytes. */
 export const RELAY_MAX_ITEM_BASE64_LENGTH = Math.ceil((RELAY_MAX_CHUNK_BYTES + 1024) / 3) * 4;
-export const RELAY_MAX_BODY_BYTES = 3_600_000;
+export const RELAY_MAX_BODY_BYTES = 4_300_000;
 
 export type RelayEvent =
   | {
@@ -319,12 +325,23 @@ export function adaptRelayChunkForAggregate(
   const parallel = Math.max(1, Math.floor(concurrency) || 1);
   const perBatchBytesPerSecond = aggregateBytesPerSecond / parallel;
   // Very slow links go straight to the floor so pieces ack/resume fast.
+  // On any link delivering at least ~512KB/s aggregate, never target
+  // below 128KB: small pieces are latency-bound and drag aggregate down
+  // further (the vicious cycle measured live).
   const target =
     aggregateBytesPerSecond <= 64 * 1024
       ? RELAY_MIN_CHUNK_BYTES
-      : perBatchBytesPerSecond * 0.5;
-  const next = Math.floor(current * 0.35 + target * 0.65);
-  if (target <= RELAY_MIN_CHUNK_BYTES && next <= RELAY_MIN_CHUNK_BYTES * 1.1) {
+      : Math.max(
+          perBatchBytesPerSecond * 0.5,
+          aggregateBytesPerSecond >= 512 * 1024 ? 128 * 1024 : RELAY_MIN_CHUNK_BYTES
+        );
+  // Grow fast, shrink slow: a transient dip (one slow batch, a GC pause)
+  // must not collapse chunk size and re-enter the latency-bound regime.
+  const next =
+    target >= current
+      ? Math.floor(current * 0.35 + target * 0.65)
+      : Math.floor(current * 0.7 + target * 0.3);
+  if (target <= RELAY_MIN_CHUNK_BYTES && next <= RELAY_MIN_CHUNK_BYTES * 1.25) {
     return RELAY_MIN_CHUNK_BYTES;
   }
   if (target >= RELAY_MAX_CHUNK_BYTES && next >= RELAY_MAX_CHUNK_BYTES * 0.9) {

@@ -1339,6 +1339,13 @@ export default function SendFlow() {
     ];
     const adaptChunkFromAggregate = () => {
       const now = performance.now();
+      if (completionSamples.length === 1) {
+        // First completion: re-baseline here so connection/startup latency
+        // before any bytes moved does not drag the estimate (and chunk
+        // size) down.
+        completionSamples[0] = { at: now, sent: relaySent };
+        return;
+      }
       completionSamples.push({ at: now, sent: relaySent });
       while (completionSamples.length > 2 && now - completionSamples[0].at > 3_000) {
         completionSamples.shift();

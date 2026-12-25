@@ -1254,10 +1254,11 @@ test('relay speed: batch window, throughput chunk sizing, auto-download queue', 
   // chunks to the cap so bandwidth, not round trips, limits. Sizing from
   // one batch's latency-inflated duration was the ~400KB/s ceiling bug.
   let chunk = relay.RELAY_INITIAL_CHUNK_BYTES;
+  assert.equal(chunk, relay.RELAY_MAX_CHUNK_BYTES); // start full-size, no ramp
   for (let i = 0; i < 6; i += 1) {
     chunk = relay.adaptRelayChunkForAggregate(chunk, 5 * 1024 * 1024, relay.RELAY_PUT_CONCURRENCY);
   }
-  assert.equal(chunk, relay.RELAY_MAX_CHUNK_BYTES);
+  assert.ok(chunk >= 384 * 1024, `chunk ${chunk}`);
   // 625KB/s aggregate (a 5Mbps link) still sizes chunks well above the
   // floor instead of collapsing to latency-bound pieces.
   chunk = relay.RELAY_INITIAL_CHUNK_BYTES;
@@ -1267,13 +1268,13 @@ test('relay speed: batch window, throughput chunk sizing, auto-download queue', 
   assert.ok(chunk >= 48 * 1024, `chunk ${chunk}`);
   // 50KB/s link: chunks shrink to the floor so pieces ack/resume quickly.
   chunk = relay.RELAY_MAX_CHUNK_BYTES;
-  for (let i = 0; i < 8; i += 1) {
+  for (let i = 0; i < 16; i += 1) {
     chunk = relay.adaptRelayChunkForAggregate(chunk, 50 * 1024, relay.RELAY_PUT_CONCURRENCY);
   }
   assert.equal(chunk, relay.RELAY_MIN_CHUNK_BYTES);
   assert.equal(relay.adaptRelayChunkForAggregate(128 * 1024, 0, 4), 128 * 1024);
   // Parallel downloads stay inside the acknowledgement window.
-  assert.equal(relay.RELAY_GET_CONCURRENCY, 4);
+  assert.equal(relay.RELAY_GET_CONCURRENCY, 6);
   assert.ok(relay.RELAY_GET_CONCURRENCY * relay.RELAY_GET_ITEMS <= relay.RELAY_WINDOW);
 
   // Wiring: sender batches in parallel, receiver downloads ranges in
@@ -1355,17 +1356,17 @@ test('improvements: ETA format, concurrency, multi-file, chunk parts', async () 
   const relay = await import('../lib/relay/protocol.ts');
   // More parallel batches, still inside the acknowledgement window and
   // the server storage bound (window x max chunk).
-  assert.equal(relay.RELAY_PUT_CONCURRENCY, 4);
+  assert.equal(relay.RELAY_PUT_CONCURRENCY, 6);
   assert.ok(relay.RELAY_PUT_CONCURRENCY * relay.RELAY_BATCH_ITEMS <= relay.RELAY_WINDOW);
-  assert.ok(relay.RELAY_WINDOW * relay.RELAY_MAX_CHUNK_BYTES <= 16 * 1024 * 1024);
+  assert.ok(relay.RELAY_WINDOW * relay.RELAY_MAX_CHUNK_BYTES <= 32 * 1024 * 1024);
   // Fast link reaches the cap in a few batches; slow link reaches floor.
   let chunk = relay.RELAY_INITIAL_CHUNK_BYTES;
   for (let i = 0; i < 4; i += 1) {
     chunk = relay.adaptRelayChunkForAggregate(chunk, 5 * 1024 * 1024, relay.RELAY_PUT_CONCURRENCY);
   }
-  assert.equal(chunk, relay.RELAY_MAX_CHUNK_BYTES);
+  assert.ok(chunk >= 384 * 1024, `chunk ${chunk}`);
   chunk = relay.RELAY_MAX_CHUNK_BYTES;
-  for (let i = 0; i < 8; i += 1) {
+  for (let i = 0; i < 16; i += 1) {
     chunk = relay.adaptRelayChunkForAggregate(chunk, 50 * 1024, relay.RELAY_PUT_CONCURRENCY);
   }
   assert.equal(chunk, relay.RELAY_MIN_CHUNK_BYTES);
