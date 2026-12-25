@@ -3085,3 +3085,89 @@ html[data-theme="light"] .buttonGlow:disabled {
     padding: 28px;
   }
 }
+
+/* DESKTOP FULL-FILL (owner direction 2026-12-26): screens fill the
+   desktop viewport — split Send/Receive, two-column Settings,
+   full-width History. Mobile untouched. */
+@media (min-width: 961px) {
+  .shell {
+    width: min(1440px, calc(100% - 72px));
+  }
+
+  .sendLayout,
+  .receiveLayout {
+    max-width: none;
+    padding: 44px 0 56px;
+    min-height: calc(100dvh - 150px);
+  }
+
+  .workflowContent {
+    display: grid;
+    grid-template-columns: minmax(300px, 0.85fr) minmax(0, 1.35fr);
+    grid-template-areas:
+      "header step"
+      "status step"
+      "extra step";
+    column-gap: 64px;
+    align-content: center;
+    min-height: calc(100dvh - 250px);
+  }
+
+  .workflowContent > .flowHeader {
+    grid-area: header;
+    align-self: end;
+  }
+
+  .workflowContent > .statusCard {
+    grid-area: status;
+    align-self: start;
+    margin-top: 26px;
+  }
+
+  .workflowContent > .senderStepBox,
+  .workflowContent > .receiverStepBox {
+    grid-area: step;
+    align-self: center;
+    min-width: 0;
+  }
+
+  .flowHeader h1 {
+    font-size: clamp(52px, 4.6vw, 72px);
+    line-height: 1.05;
+  }
+
+  .flowHeader .subtitle {
+    font-size: 17px;
+    max-width: 420px;
+  }
+
+  .dropzone {
+    min-height: 54vh;
+  }
+
+  .receiverStepBox .joinForm {
+    max-width: none;
+    padding: 56px 48px;
+  }
+
+  .utilityPage {
+    max-width: none;
+    padding: 44px 0 64px;
+    min-height: calc(100dvh - 150px);
+  }
+
+  .settingsPage {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 22px;
+    align-content: start;
+  }
+
+  .settingsPage > .utilityHeader,
+  .settingsPage > .utilityNotice {
+    grid-column: 1 / -1;
+  }
+
+  .historyPage .historyRow {
+    padding: 16px 20px;
+  }
+}

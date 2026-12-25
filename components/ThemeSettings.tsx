@@ -85,7 +85,7 @@ export default function ThemeSettings() {
   }
 
   return (
-    <main className="shell utilityPage">
+    <main className="shell utilityPage settingsPage">
       <header className="utilityHeader">
         <h1>Settings</h1>
         <p>Connection, saved devices, and appearance.</p>
