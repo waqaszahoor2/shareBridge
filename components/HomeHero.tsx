@@ -140,7 +140,7 @@ export default function HomeHero() {
         tilts.forEach((tilt, i) => {
           ctx.save();
           ctx.translate(cx, cy);
-          ctx.rotate(tilt + Math.sin(time * 0.28 + i) * 0.07);
+          ctx.rotate(tilt + Math.sin(time * 0.55 + i) * 0.08);
           ctx.beginPath();
           ctx.ellipse(0, 0, orbitR * (1 - i * 0.07), orbitR * 0.42, 0, 0, Math.PI * 2);
           ctx.strokeStyle = `rgba(96,165,250,${0.5 - i * 0.08})`;
@@ -149,7 +149,7 @@ export default function HomeHero() {
           ctx.restore();
         });
         for (let i = 0; i < 46; i += 1) {
-          const a = time * (0.55 + (i % 5) * 0.11) + i * 2.399;
+          const a = time * (1.15 + (i % 5) * 0.22) + i * 2.399;
           const rr = orbitR * (0.55 + ((i * 37) % 50) / 100);
           const px = cx + Math.cos(a) * rr;
           const py = cy + Math.sin(a) * rr * 0.62;
@@ -159,7 +159,7 @@ export default function HomeHero() {
           ctx.fill();
         }
         for (let i = 0; i < 9; i += 1) {
-          const a = time * 0.72 + i * 0.7;
+          const a = time * 1.5 + i * 0.7;
           const rr = orbitR * (0.72 + (i % 3) * 0.16);
           const px = cx + Math.cos(a) * rr;
           const py = cy + Math.sin(a) * rr * 0.6;
