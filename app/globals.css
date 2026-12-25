@@ -2954,3 +2954,38 @@ html[data-theme="light"] .textField {
     color: #0F172A;
   }
 }
+
+/* Overflow + disabled-button fixes from live device verification */
+.utilityPage {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.utilityPage > *,
+.historyRow,
+.utilityCard {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.buttonPrimary:disabled,
+.buttonGlow:disabled {
+  background: #1E3A5F;
+  color: #B9C6DA;
+  box-shadow: none;
+  opacity: 1;
+  cursor: not-allowed;
+}
+
+html[data-theme="light"] .buttonPrimary:disabled,
+html[data-theme="light"] .buttonGlow:disabled {
+  background: #BFDBFE;
+  color: #1E40AF;
+}
+
+@media (prefers-color-scheme: light) {
+  html:not([data-theme="dark"]) .buttonPrimary:disabled,
+  html:not([data-theme="dark"]) .buttonGlow:disabled {
+    background: #BFDBFE;
+    color: #1E40AF;
+  }
+}
