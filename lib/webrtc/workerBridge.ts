@@ -76,9 +76,20 @@ export class TransferWorkerBridge {
     }
     const requestId = this.nextRequestId++;
     return new Promise<T>((resolve, reject) => {
+      // A worker that never answers (stale chunk after deploy, hung
+      // script) must not hang the transfer forever: time out and let
+      // callers fall back to main-thread crypto. Owner bug 2026-12-26:
+      // both sides stuck on Connecting for minutes.
+      const timeoutMs = payload.kind === 'set-key' ? 3_000 : 20_000;
+      const timer = setTimeout(() => {
+        if (this.pending.delete(requestId)) {
+          this.terminateWorkerOnly();
+          reject(new Error('Transfer worker timed out; using main thread.'));
+        }
+      }, timeoutMs);
       this.pending.set(requestId, {
-        resolve: resolve as (v: unknown) => void,
-        reject
+        resolve: (v: unknown) => { clearTimeout(timer); resolve(v as T); },
+        reject: (err: Error) => { clearTimeout(timer); reject(err); }
       });
       this.worker!.postMessage({ ...payload, requestId }, transfer);
     });
