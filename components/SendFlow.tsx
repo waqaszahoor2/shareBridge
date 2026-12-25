@@ -164,6 +164,7 @@ export default function SendFlow() {
   const apiTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const transferStartedAtRef = useRef(0);
   const relayStartedRef = useRef(false);
+  const relayAckPollGenRef = useRef(0);
   const userCancelledRef = useRef(false);
   const directConnectedRef = useRef(false);
   // Last time the direct path demonstrably progressed (handshake message,
@@ -1307,6 +1308,25 @@ export default function SendFlow() {
       setEta(etaSeconds(Math.max(0, relayTotal - relaySent), currentSpeed));
     };
 
+    // Background ack polling: put responses carry ackedSeq from when the
+    // request started, so without this the sender only learns the window
+    // opened after stalling and polling — visible as burst-then-wait
+    // speed. A light state poll keeps ackedSeq fresh while transferring.
+    let ackPollStopped = false;
+    const ackPollGen = ++relayAckPollGenRef.current;
+    const ackPoll = (async () => {
+      while (!ackPollStopped && ackPollGen === relayAckPollGenRef.current && !isCancelled()) {
+        await sleep(400);
+        if (ackPollStopped || ackPollGen !== relayAckPollGenRef.current || isCancelled()) break;
+        try {
+          const result = await relayState(credentials);
+          if (result.relay) ackedSeq = Math.max(ackedSeq, result.relay.ackedSeq);
+        } catch {
+          // Transient: the put path's own retry/window handling covers it.
+        }
+      }
+    })();
+    void ackPoll;
     const refreshAcked = async () => {
       const result = await withRelayRetry(() => relayState(credentials), {
         isCancelled,
@@ -1549,6 +1569,7 @@ export default function SendFlow() {
         throw err;
       }
     }
+    ackPollStopped = true;
     setSentBytes(relayTotal);
     completeSenderTransfer();
   }

@@ -1484,7 +1484,7 @@ export default function ReceiveFlow() {
         nextSeq += 1;
         if (completed) break;
       }
-      if (writtenSeq - lastAckSent >= RELAY_GET_ITEMS) queueAck(writtenSeq);
+      if (writtenSeq - lastAckSent >= 3) queueAck(writtenSeq);
 
       if (completed) {
         // Final acknowledgement is explicit and awaited so the sender can

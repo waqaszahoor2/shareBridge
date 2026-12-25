@@ -19,11 +19,11 @@ import type { FileMeta } from '@/lib/types';
  *
  * Flow control: the sender may run at most RELAY_WINDOW items ahead of the
  * receiver's acknowledged sequence, which bounds server storage per session
- * to roughly RELAY_WINDOW * RELAY_MAX_CHUNK_BYTES (64 x 512KB = 32MB raw,
+ * to roughly RELAY_WINDOW * RELAY_MAX_CHUNK_BYTES (96 x 512KB = 48MB raw,
  * ~21MB base64, only reached if the receiver goes offline mid-transfer;
- * acknowledged items are deleted immediately). Six concurrent 6-item
- * upload batches and six concurrent 6-item download batches keep up to 36
- * items (up to ~18MB) in flight each way, so link bandwidth — not the
+ * acknowledged items are deleted immediately). Eight concurrent 6-item
+ * upload batches and eight concurrent 6-item download batches keep up to
+ * 48 items (up to ~24MB) in flight each way, so link bandwidth — not the
  * round-trip time to the relay server — is the limit on fast networks.
  * (A single download batch in flight capped receiving near 400KB/s from
  * Pakistan, where one relay round trip costs several hundred
@@ -32,7 +32,7 @@ import type { FileMeta } from '@/lib/types';
  * acknowledgement headroom beyond the in-flight items.
  */
 
-export const RELAY_WINDOW = 64;
+export const RELAY_WINDOW = 96;
 export const RELAY_MIN_CHUNK_BYTES = 16 * 1024;
 /**
  * 512KB raw -> ~683KB base64 JSON item, safely under the ~1MB single-value
@@ -50,9 +50,9 @@ export const RELAY_INITIAL_CHUNK_BYTES = RELAY_MAX_CHUNK_BYTES;
 export const RELAY_BATCH_ITEMS = 6;
 export const RELAY_GET_ITEMS = 6;
 /** Concurrent put-batch requests the sender keeps in flight. */
-export const RELAY_PUT_CONCURRENCY = 6;
+export const RELAY_PUT_CONCURRENCY = 8;
 /** Concurrent get requests the receiver keeps in flight (ordered ranges). */
-export const RELAY_GET_CONCURRENCY = 6;
+export const RELAY_GET_CONCURRENCY = 8;
 /** Base64 inflates by 4/3; frame header + GCM overhead is under 128 bytes. */
 export const RELAY_MAX_ITEM_BASE64_LENGTH = Math.ceil((RELAY_MAX_CHUNK_BYTES + 1024) / 3) * 4;
 export const RELAY_MAX_BODY_BYTES = 4_300_000;
