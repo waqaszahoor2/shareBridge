@@ -3239,3 +3239,16 @@ html[data-theme="light"] .buttonGlow:disabled {
     align-items: flex-start;
   }
 }
+
+@media (min-width: 961px) {
+  .tunnelHeroContent {
+    justify-self: start;
+    margin-right: auto;
+    text-align: left;
+  }
+
+  .tunnelHeroContent h1,
+  .tunnelHeroContent p {
+    text-align: left;
+  }
+}
